@@ -557,7 +557,42 @@ app.get('/api/stream/:videoId', async (req, res) => {
 // it plays in a native <video>. Same review gate as /api/stream: a video the
 // child may not play gets no stream. The mp4 is proxied from our own origin so
 // it works over https and with byte ranges (iOS needs 206s).
-const playCache = new Map(); // videoId -> { url, expiresAt }
+const playCache = new Map(); // videoId -> { url, hls, expiresAt }
+const PLAY_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // CDN links last ~6h; a long video must not 404 mid-play
+const hlsLib = require('./hls');
+const PLAY_ITAGS = [136, 137, 134]; // 720p, 1080p, 360p video-only (avc1); audio is itag 140
+
+// Resolve the CDN links + segment indexes for the HLS rendition set. Throws if
+// there is no audio or no video track at all.
+async function buildPlayHls(videoId) {
+  const info = await innertube.getStreamInfo(videoId);
+  if (info.isLive) throw new Error('live');
+  const meta = itag => info.formats.find(f => f.itag === itag && f.init_range && f.index_range);
+  const fetchSidx = async (url, f) => {
+    const r = await fetch(url, { headers: { Range: `bytes=${f.index_range.start}-${f.index_range.end}` } });
+    if (!r.ok && r.status !== 206) throw new Error(`sidx ${r.status}`);
+    return hlsLib.parseSidx(Buffer.from(await r.arrayBuffer()), f.index_range.end);
+  };
+  const build = async itag => {
+    const f = meta(itag);
+    if (!f) return null;
+    const url = await resolveInvidiousUrl(videoId, itag);
+    if (!url) return null;
+    return { itag, f, url, segs: await fetchSidx(url, f) };
+  };
+  const [audio, ...vids] = await Promise.all([140, ...PLAY_ITAGS].map(i => build(i).catch(() => null)));
+  const video = vids.filter(Boolean);
+  if (!audio || !video.length) throw new Error('no separate video/audio');
+  const codec = f => (f.mime_type.match(/codecs="([^"]+)"/) || [])[1];
+  const tracks = { a: audio };
+  const variants = [];
+  for (const v of video) {
+    tracks[`v${v.itag}`] = v;
+    variants.push({ key: v.itag, width: v.f.width, height: v.f.height, fps: v.f.fps, bandwidth: v.f.bitrate, codecs: codec(v.f) });
+  }
+  variants.sort((x, y) => (x.height === 720 ? -1 : y.height === 720 ? 1 : y.height - x.height)); // 720p first: iOS starts on the first listed
+  return { tracks, master: hlsLib.masterPlaylist('.', variants, { bandwidth: audio.f.bitrate, codecs: codec(audio.f) }), maxHeight: Math.max(...variants.map(v => v.height)) };
+}
 
 app.get('/api/play/:videoId', async (req, res) => {
   const { videoId } = req.params;
@@ -570,13 +605,20 @@ app.get('/api/play/:videoId', async (req, res) => {
       : { playable: false };
   if (!gate.playable) return res.status(403).json({ error: 'Video not available', reason: gate.reason || 'review_failed' });
   try {
-    const hit = playCache.get(videoId);
+    let hit = playCache.get(videoId);
     if (!hit || hit.expiresAt < Date.now()) {
-      const url = await resolveInvidiousUrl(videoId, 18);
-      if (!url) throw new Error('No muxed stream');
-      playCache.set(videoId, { url, expiresAt: Date.now() + STREAM_CACHE_TTL_MS });
+      // 360p muxed mp4 (always tried) + HLS built from the separate 720p/1080p files.
+      const [url, hls] = await Promise.all([
+        resolveInvidiousUrl(videoId, 18).catch(() => null),
+        buildPlayHls(videoId).catch(err => { console.error(`[play] hls failed ${videoId}: ${err.message}`); return null; }),
+      ]);
+      if (!url && !hls) throw new Error('No stream');
+      hit = { url, hls, expiresAt: Date.now() + PLAY_CACHE_TTL_MS };
+      playCache.set(videoId, hit);
     }
-    res.json({ url: `/api/play/${videoId}/media`, type: 'mp4' });
+    const out = { url: hit.url ? `/api/play/${videoId}/media` : null, type: 'mp4' };
+    if (hit.hls) out.hlsUrl = `/api/play/${videoId}/hls/master.m3u8`;
+    return res.json(out);
   } catch (err) {
     console.error(`[play] No stream for ${videoId}: ${err.message}`);
     res.status(502).json({ error: 'Stream unavailable', detail: err.message });
@@ -586,9 +628,30 @@ app.get('/api/play/:videoId', async (req, res) => {
 // Bytes for a stream /api/play/:id just approved (404 unless it was resolved first).
 app.get('/api/play/:videoId/media', async (req, res) => {
   const hit = playCache.get(req.params.videoId);
-  if (!hit || hit.expiresAt < Date.now()) return res.status(404).end();
+  if (!hit?.url || hit.expiresAt < Date.now()) return res.status(404).end();
   try { await proxyStream(hit.url, req, res); }
   catch (err) { console.error(`[play] proxy failed ${req.params.videoId}:`, err.message); if (!res.headersSent) res.status(502).end(); }
+});
+
+// HLS playlists + bytes. Only reachable after /api/play/:id passed the review
+// gate and cached the entry (404 otherwise), same as /media.
+app.get('/api/play/:videoId/hls/:file', async (req, res) => {
+  const hit = playCache.get(req.params.videoId);
+  if (!hit?.hls || hit.expiresAt < Date.now()) return res.status(404).end();
+  const m = /^(master\.m3u8|(a|v\d+)\.(m3u8|mp4))$/.exec(req.params.file);
+  if (!m) return res.status(404).end();
+  if (m[1] === 'master.m3u8') {
+    res.set('Content-Type', 'application/vnd.apple.mpegurl');
+    return res.send(hit.hls.master);
+  }
+  const t = hit.hls.tracks[m[2]];
+  if (!t) return res.status(404).end();
+  if (m[3] === 'm3u8') {
+    res.set('Content-Type', 'application/vnd.apple.mpegurl');
+    return res.send(hlsLib.mediaPlaylist(`${m[2]}.mp4`, t.f.init_range, t.segs));
+  }
+  try { await proxyStream(t.url, req, res); }
+  catch (err) { console.error(`[play] hls proxy failed ${req.params.videoId}:`, err.message); if (!res.headersSent) res.status(502).end(); }
 });
 
 // The player reports "embed refused AND no stream". Re-check here (never trust

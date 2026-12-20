@@ -274,7 +274,11 @@ export default function MiniPlayer() {
             if (r.status === 502) fetch(`/api/play/${encodeURIComponent(id)}/unplayable`, { method: 'POST' }).catch(() => {});
             return null;
           })
-          .then(j => { if (j?.url && id === videoIdRef.current) setStreamSrc(j.url); })
+          .then(j => { if (!j || id !== videoIdRef.current) return;
+            // iOS/Safari plays HLS natively: 720p/1080p. Elsewhere, the 360p mp4.
+            const nativeHls = document.createElement('video').canPlayType('application/vnd.apple.mpegurl');
+            const src = (j.hlsUrl && nativeHls) ? j.hlsUrl : j.url;
+            if (src) setStreamSrc(src); })
           .catch(() => {});
       }
 
