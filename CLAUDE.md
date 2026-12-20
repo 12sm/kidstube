@@ -47,6 +47,7 @@ After any backend file change: `docker compose build backend && docker compose u
 | `backend/src/ytdlp.js` | yt-dlp metadata + transcript fetching |
 | `backend/src/filter.js` | Pass 1: keyword + channel block filter |
 | `backend/src/llm.js` | Pass 2: Claude Haiku LLM appropriateness check |
+| `backend/src/channelCooldown.js` | Per-kid channel variety limit (N videos per channel in W hours; 2+ min watches count). Applied in /api/playable, feed, related, offline picks; search marks locked results instead of hiding them |
 | `frontend/src/App.jsx` | Router, ProfileContext, route definitions |
 | `frontend/src/contexts/PlayerContext.jsx` | Global video player state |
 | `frontend/src/components/MiniPlayer.jsx` | Persistent video player (full/mini/landscape) |
@@ -67,7 +68,7 @@ GOOGLE_CLIENT_ID=
 GOOGLE_CLIENT_SECRET=
 GOOGLE_REDIRECT_URI=
 YOUTUBE_API_KEY=
-ANTHROPIC_API_KEY=      # optional — LLM filter skipped if placeholder
+ANTHROPIC_API_KEY=      # required for new videos — without it channel videos stay pending (fail closed)
 ENCRYPTION_KEY=         # AES-256 key for token storage
 SESSION_SECRET=
 ```
@@ -83,3 +84,7 @@ SESSION_SECRET=
 - YouTube iframe embeds: always use `mute=1&autoplay=1&playsinline=1&fs=0&enablejsapi=1`
 - Video end detection: postMessage `onStateChange` with `info === 0`
 - Progress tracking: postMessage `infoDelivery` → `info.currentTime` / `info.duration`
+
+## Where the truth lives
+
+Local `main` on this box is the source of truth and is what runs (docker compose builds from it). The GitHub repo is only a courtesy copy for a friend; pushing is optional and not part of shipping (Michael, 2026-10-11).

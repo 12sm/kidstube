@@ -1,6 +1,54 @@
 import React, { useRef, useState, useEffect, useContext } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ProfileContext } from '../App.jsx';
+import { useDownloads } from '../contexts/DownloadsContext.jsx';
+
+// ── Saved badge (shown on the thumbnail when a video is downloaded) ─────────
+function SavedBadge() {
+  return (
+    <span className="absolute top-2 left-2 bg-black/80 text-white text-[10px] px-1.5 py-0.5 rounded-full flex items-center gap-1">
+      <svg viewBox="0 0 24 24" className="w-3 h-3 fill-white"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
+      Saved
+    </span>
+  );
+}
+
+// ── Channel break (variety limit) ───────────────────────────────────────────
+// Search results from a channel on a cooldown come back with locked_until.
+// They stay listed, dimmed with a lock and the time left; tapping one shows
+// the "taking a break" screen. Returns ms left (0 once it's open again).
+function useLockedLeft(lockedUntil) {
+  const until = lockedUntil ? Date.parse(lockedUntil) : NaN;
+  const [now, setNow] = useState(() => Date.now());
+  const active = Number.isFinite(until) && until > now;
+  useEffect(() => {
+    if (!active) return;
+    const t = setInterval(() => setNow(Date.now()), 15000);
+    return () => clearInterval(t);
+  }, [active]);
+  return active ? until - now : 0;
+}
+
+function formatLeft(ms) {
+  const mins = Math.max(1, Math.ceil(ms / 60000));
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return h > 0 ? `${h}h ${m}m` : `${m} min`;
+}
+
+function LockedBadge({ msLeft }) {
+  return (
+    <>
+      <div className="absolute inset-0 bg-black/45 flex items-center justify-center z-10">
+        <svg viewBox="0 0 24 24" className="w-7 h-7 fill-white/90"><path d="M12 2a5 5 0 0 0-5 5v3H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2h-1V7a5 5 0 0 0-5-5zm-3 8V7a3 3 0 0 1 6 0v3H9z"/></svg>
+      </div>
+      <span className="absolute top-2 left-2 z-20 bg-black/80 text-white text-[11px] px-2 py-0.5 rounded-full flex items-center gap-1">
+        <svg viewBox="0 0 24 24" className="w-3 h-3 fill-white"><path d="M12 2a5 5 0 0 0-5 5v3H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2h-1V7a5 5 0 0 0-5-5zm-3 8V7a3 3 0 0 1 6 0v3H9z"/></svg>
+        Back in {formatLeft(msLeft)}
+      </span>
+    </>
+  );
+}
 
 function timeAgo(dateStr) {
   if (!dateStr) return '';
@@ -43,6 +91,15 @@ let stopCurrentPreview = null;
 function CardMenu({ video, onClose, onRemoved }) {
   const navigate = useNavigate();
   const { profileId } = useContext(ProfileContext);
+  const dl = useDownloads?.();
+  const flagged = dl?.isFlagged?.(video.video_id);
+
+  const toggleFlag = () => {
+    if (!dl) return;
+    if (flagged) dl.unflag(video.video_id);
+    else dl.flag(video.video_id);
+    onClose();
+  };
 
   const notInterested = () => {
     fetch('/api/not-interested', {
@@ -72,6 +129,20 @@ function CardMenu({ video, onClose, onRemoved }) {
           </div>
         </div>
 
+        {dl && (
+          <button
+            onClick={toggleFlag}
+            className="flex items-center gap-4 w-full px-4 py-4 hover:bg-yt-hover transition-colors text-left"
+          >
+            <svg viewBox="0 0 24 24" className="w-5 h-5 fill-yt-muted flex-shrink-0">
+              {flagged
+                ? <path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/>
+                : <path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/>}
+            </svg>
+            <span className="text-yt-text text-sm">{flagged ? 'Saved for download' : 'Save for download'}</span>
+          </button>
+        )}
+
         <button
           onClick={() => { onClose(); navigate(`/channel/${video.channel_id}`); }}
           className="flex items-center gap-4 w-full px-4 py-4 hover:bg-yt-hover transition-colors text-left"
@@ -100,14 +171,18 @@ function CardMenu({ video, onClose, onRemoved }) {
 export default function VideoCard({ video, compact = false, stacked = false, disablePreview = false, watchProgress = null, onRemoved, replaceNav = false }) {
   const navigate = useNavigate();
   const cardRef  = useRef(null);
+  const dl = useDownloads?.();
+  const downloaded = dl?.isDownloaded?.(video?.video_id);
 
   const goWatch = (videoId) => navigate(`/watch/${videoId}`, { replace: replaceNav });
   const timerRef  = useRef(null);
   const [previewing, setPreviewing] = useState(false);
   const [menuOpen,   setMenuOpen]   = useState(false);
+  const lockedLeft = useLockedLeft(video?.locked_until);
+  const locked = lockedLeft > 0;
 
   useEffect(() => {
-    if (compact || disablePreview || !video?.video_id) return;
+    if (compact || disablePreview || locked || !video?.video_id) return;
     const el = cardRef.current;
     if (!el) return;
     const observer = new IntersectionObserver(
@@ -127,7 +202,7 @@ export default function VideoCard({ video, compact = false, stacked = false, dis
     );
     observer.observe(el);
     return () => { observer.disconnect(); clearTimeout(timerRef.current); };
-  }, [compact, disablePreview, video?.video_id]);
+  }, [compact, disablePreview, locked, video?.video_id]);
 
   if (!video) return null;
 
@@ -145,6 +220,7 @@ export default function VideoCard({ video, compact = false, stacked = false, dis
               {video.thumbnail_url && (
                 <img src={video.thumbnail_url} alt={video.title} loading="lazy" className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" />
               )}
+              {downloaded && <SavedBadge />}
               {formatDuration(video.duration_seconds) && (
                 <span className="absolute bottom-2 right-2 bg-black/80 text-white text-xs px-1.5 py-0.5 rounded font-mono">
                   {formatDuration(video.duration_seconds)}
@@ -178,8 +254,9 @@ export default function VideoCard({ video, compact = false, stacked = false, dis
           >
             <div className="relative flex-shrink-0 w-36 aspect-video rounded-lg overflow-hidden bg-yt-card">
               {video.thumbnail_url && (
-                <img src={video.thumbnail_url} alt={video.title} loading="lazy" className="w-full h-full object-cover" />
+                <img src={video.thumbnail_url} alt={video.title} loading="lazy" className={`w-full h-full object-cover ${locked ? 'grayscale opacity-60' : ''}`} />
               )}
+              {locked && <LockedBadge msLeft={lockedLeft} />}
               {formatDuration(video.duration_seconds) && (
                 <span className="absolute bottom-1 right-1 bg-black/80 text-white text-xs px-1 rounded font-mono">
                   {formatDuration(video.duration_seconds)}
@@ -220,9 +297,10 @@ export default function VideoCard({ video, compact = false, stacked = false, dis
                 src={video.thumbnail_url}
                 alt={video.title}
                 loading="lazy"
-                className={`w-full h-full object-cover transition-all duration-500 ${previewing ? 'opacity-0' : 'opacity-100 group-hover:scale-105'}`}
+                className={`w-full h-full object-cover transition-all duration-500 ${previewing ? 'opacity-0' : locked ? 'grayscale opacity-60' : 'opacity-100 group-hover:scale-105'}`}
               />
             )}
+            {locked && <LockedBadge msLeft={lockedLeft} />}
             {previewing && (
               <>
                 <iframe src={previewSrc} className="absolute inset-0 w-full h-full border-0" allow="autoplay; encrypted-media" title={video.title} />
@@ -234,6 +312,7 @@ export default function VideoCard({ video, compact = false, stacked = false, dis
                 </div>
               </>
             )}
+            {downloaded && <SavedBadge />}
             {!previewing && formatDuration(video.duration_seconds) && (
               <span className="absolute bottom-2 right-2 bg-black/80 text-white text-xs px-1.5 py-0.5 rounded font-mono">
                 {formatDuration(video.duration_seconds)}
@@ -258,7 +337,7 @@ export default function VideoCard({ video, compact = false, stacked = false, dis
           </button>
 
           {/* Text */}
-          <button onClick={() => goWatch(video.video_id)} className="flex-1 min-w-0 text-left">
+          <button onClick={() => goWatch(video.video_id)} className={`flex-1 min-w-0 text-left ${locked ? 'opacity-60' : ''}`}>
             <h3 className="text-yt-text text-sm font-medium line-clamp-2 leading-snug">{video.title}</h3>
             <p className="text-yt-muted text-xs mt-0.5">{video.channel_name}</p>
             <p className="text-yt-muted text-xs">{metaParts.join(' · ') || '\u00A0'}</p>

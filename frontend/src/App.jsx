@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate, useNavigate, useLocation } from 'react-router-dom';
 
 import ProfileSelect from './pages/ProfileSelect.jsx';
 import Home         from './pages/Home.jsx';
@@ -10,8 +10,11 @@ import Library      from './pages/Library.jsx';
 import History      from './pages/History.jsx';
 import Admin        from './pages/Admin.jsx';
 import Search       from './pages/Search.jsx';
+import Downloads    from './pages/Downloads.jsx';
 import MiniPlayer   from './components/MiniPlayer.jsx';
+import PlaybackGateNotice from './components/PlaybackGateNotice.jsx';
 import { PlayerProvider } from './contexts/PlayerContext.jsx';
+import { DownloadsProvider, useDownloads } from './contexts/DownloadsContext.jsx';
 
 // Profile context — stores active profile in localStorage
 export const ProfileContext = React.createContext(null);
@@ -37,6 +40,19 @@ function useProfile() {
   return { profileId, profileName, selectProfile, clearProfile };
 }
 
+function OfflineRedirect() {
+  const { online } = useDownloads();
+  const navigate = useNavigate();
+  const location = useLocation();
+  useEffect(() => {
+    if (!online && (location.pathname === '/' || location.pathname === '/home')) {
+      navigate('/downloads', { replace: true });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [online, location.pathname]);
+  return null;
+}
+
 function OfflineBanner() {
   const [offline, setOffline] = useState(!navigator.onLine);
   useEffect(() => {
@@ -59,27 +75,33 @@ export default function App() {
 
   return (
     <ProfileContext.Provider value={profileState}>
-      <PlayerProvider>
-        <BrowserRouter>
-          <OfflineBanner />
-          <Routes>
-            <Route path="/"                  element={profileState.profileId ? <Navigate to="/home" replace /> : <ProfileSelect />} />
-            <Route path="/home"              element={<Home key="home" />} />
-            <Route path="/shorts"            element={<Home key="shorts" />} />
-            <Route path="/channels"           element={<Channels />} />
-            <Route path="/channel/:channelId" element={<Channel />} />
-            <Route path="/watch/:videoId"     element={<Watch />} />
-            <Route path="/library"            element={<Library />} />
-            <Route path="/library/history"   element={<History />} />
-            <Route path="/search"            element={<Search />} />
-            <Route path="/admin/*"            element={<Admin />} />
-            <Route path="*"                  element={<Navigate to="/" replace />} />
-          </Routes>
+      <DownloadsProvider profileId={profileState.profileId}>
+        <PlayerProvider>
+          <BrowserRouter>
+            <OfflineBanner />
+            <OfflineRedirect />
+            <Routes>
+              <Route path="/"                  element={profileState.profileId ? <Navigate to="/home" replace /> : <ProfileSelect />} />
+              <Route path="/home"              element={<Home key="home" />} />
+              <Route path="/shorts"            element={<Home key="shorts" />} />
+              <Route path="/channels"           element={<Channels />} />
+              <Route path="/channel/:channelId" element={<Channel />} />
+              <Route path="/watch/:videoId"     element={<Watch />} />
+              <Route path="/library"            element={<Library />} />
+              <Route path="/library/history"   element={<History />} />
+              <Route path="/search"            element={<Search />} />
+              <Route path="/downloads"          element={<Downloads />} />
+              <Route path="/admin/*"            element={<Admin />} />
+              <Route path="*"                  element={<Navigate to="/" replace />} />
+            </Routes>
 
-          {/* Persistent mini player — lives outside Routes so it survives navigation */}
-          <MiniPlayer />
-        </BrowserRouter>
-      </PlayerProvider>
+            {/* Persistent mini player — lives outside Routes so it survives navigation */}
+            <MiniPlayer />
+            {/* Review gate: "checking" spinner, or the kid notice + suggested video */}
+            <PlaybackGateNotice />
+          </BrowserRouter>
+        </PlayerProvider>
+      </DownloadsProvider>
     </ProfileContext.Provider>
   );
 }

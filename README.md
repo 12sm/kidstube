@@ -97,6 +97,50 @@ The feed isn't random — it adapts to each child:
 - Max 2 videos per channel per page prevents any single channel from dominating
 - Parents can tune per-tag multipliers (0-3x), set hard caps, and adjust the behavior ceiling
 
+## Offline Downloads (Trip Mode)
+
+For flights, road trips, or anywhere the server isn't reachable: a parent builds a
+curated, fully-offline video stash on one child's iPad before you leave, and the app
+plays it back with zero network — no Wi-Fi, no cell signal, nothing.
+
+**Before the trip, on home Wi-Fi:**
+
+1. **Admin > Downloads** — pick a profile, set a target duration (default 180 minutes)
+   and optional topic tags (comma-separated, e.g. `cats, animals, solar`), then click
+   **Build**. The backend selects videos (only ones already approved for that profile —
+   the same safety guarantee as the regular feed) and downloads them as 360p MP4s in
+   the background.
+2. **On the child's iPad**, open the PWA on that same Wi-Fi. A banner appears —
+   "…trip videos are ready — Download to this iPad" — that pulls the video files
+   into the browser's offline cache and requests persistent storage so iOS won't
+   evict them under storage pressure.
+
+**Video selection** fills to the target duration by mixing ~70% videos from the
+child's last 7 days of watch history (re-watch favorites first, then unwatched videos
+from their most-watched channels) with ~30% from the parent's topic tags, capped at
+4 videos per channel and deduped. If there isn't enough matching content, it spills
+over to any approved video so the stash is never empty.
+
+**Offline, the app is unaware anything is different:** the service worker serves the
+app shell, the home feed automatically redirects to a dedicated **Downloads** page
+when there's no connection, and tapping a video plays it from a local `blob:` URL
+(muted autoplay + tap-to-unmute, same as the normal player) instead of an embed.
+Watch progress is queued in `localStorage` and synced back to the server the next
+time the device reconnects.
+
+**Known limitations:**
+- Not every video downloads successfully — YouTube sometimes blocks a specific video
+  for a given client (age/region/PO-token gating), which surfaces as
+  `"This video is not available"`. The build marks that video `failed` and keeps
+  going, so a stash can come up short of the requested target. There's no automatic
+  backfill yet — the Admin panel shows the shortfall so you can adjust tags and
+  rebuild if needed.
+- File sizes add up fast at 360p (a 22-minute video was ~87 MB), so a full 3-hour
+  stash is roughly 700 MB. iOS's Cache Storage quota isn't unlimited — the Admin
+  panel shows total size so you can gauge whether it'll fit.
+- Built and tested against one profile (Emery) for one actual trip; the
+  implementation itself is profile-generic and works for any child profile.
+
 ---
 
 ## Prerequisites

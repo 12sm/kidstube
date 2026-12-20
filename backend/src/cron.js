@@ -4,10 +4,14 @@ const youtube = require('./youtube');
 const rss = require('./rss');
 const ytdlp = require('./ytdlp');
 const filter = require('./filter');
-const { runLlmCheck } = require('./llm');
+const llm = require('./llm');
+const reviewGate = require('./reviewGate');
+const transcriptRules = require('./transcriptRules');
 const { parseTopicCategories } = require('./youtube');
 const { runDailyInsightsPass, runWeeklyConsolidationPass } = require('./insights');
-const { scrapeWatchHistory } = require('./history-scraper');
+const historyScraper = require('./history-scraper');
+const syncStatus = require('./syncStatus');
+const kidUpkeep = require('./kidUpkeep');
 
 let isRunning = false;
 
@@ -28,10 +32,20 @@ async function runNightlyJob() {
   try {
     const profiles = db.getProfiles();
 
+    // Step 0: channel videos left pending by an earlier run (LLM cap hit, or the
+    // LLM errored) get first claim on tonight's LLM budget. Until reviewed they
+    // stay pending, i.e. unplayable.
+    try {
+      await reviewPendingChannelVideos(stats, llmState);
+    } catch (err) {
+      console.error('[Cron] Pending channel-video review failed:', err.message);
+    }
+
     for (const profile of profiles) {
       console.log(`[Cron] Processing profile: ${profile.name} (id=${profile.id})`);
 
-      // Step 1: Sync subscriptions via OAuth (weekly, only if account connected)
+      // Step 1: Sync subscriptions via OAuth (weekly; a 1-unit login check the
+      // other nights) and record whether the Google login still works
       try {
         await syncSubscriptions(profile);
       } catch (err) {
@@ -122,30 +136,46 @@ async function runNightlyJob() {
       }
     }
 
-    // Step 6: LLM review of search-imported videos (needs_llm_review = 1)
-    const pendingReview = db.getDb().prepare(`
-      SELECT video_id, title, description, transcript, duration_seconds, channel_id
-      FROM videos WHERE status = 'approved' AND needs_llm_review = 1
-    `).all();
-
-    if (pendingReview.length > 0) {
-      console.log(`[Cron] LLM-reviewing ${pendingReview.length} search-imported videos`);
-      for (const video of pendingReview) {
-        try {
-          const result = await runLlmCheck(video, { childProfile: null });
-          if (result.approved) {
-            if (result.tags && result.tags.length > 0) db.insertVideoTags(video.video_id, result.tags);
-            db.getDb().prepare('UPDATE videos SET needs_llm_review = 0 WHERE video_id = ?').run(video.video_id);
-          } else {
-            db.updateVideoStatus(video.video_id, 'rejected', `LLM: ${result.reason || 'inappropriate content'}`);
-            db.getDb().prepare('UPDATE videos SET needs_llm_review = 0 WHERE video_id = ?').run(video.video_id);
-            stats.rejected++;
-          }
-        } catch (err) {
-          console.error(`[Cron] LLM review failed for ${video.video_id}:`, err.message);
-        }
-        await new Promise(r => setTimeout(r, 1200));
+    // Step 5b: Grown-up profiles (Front Row's Web tab) only get their weekly
+    // YouTube subscription refresh. New channels land unpicked (whitelisted 0)
+    // for the parent to choose; no history discovery, RSS, backfill or LLM.
+    // A failure here is logged and never stops the kid job.
+    let adults = [];
+    try {
+      adults = db.getAdultProfiles();
+    } catch (err) {
+      console.error('[Cron] Could not list grown-up profiles:', err.message);
+    }
+    for (const adult of adults) {
+      try {
+        await syncSubscriptions(adult);
+      } catch (err) {
+        console.error(`[Cron] Subscription sync failed for grown-up ${adult.name}:`, err.message);
       }
+    }
+
+    // Step 6: LLM review of search/enrichment-imported videos (needs_llm_review = 1),
+    // once per child against THAT child's profile (it used to pass childProfile: null,
+    // which judged everything for "ages 7–8"). Verdicts land in video_reviews and
+    // gate playback per child. A video rejected for every child is rejected
+    // outright; any LLM error leaves it pending (still gated) for the next run.
+    try {
+      await reviewPendingImports(stats);
+    } catch (err) {
+      console.error('[Cron] Pending-import review failed:', err.message);
+    }
+
+    // Step 7: so a tap never ends on "Oops, not ready": pull videos gone from
+    // YouTube, then check each kid's channel videos for that kid ahead of time.
+    try {
+      const swept = await kidUpkeep.sweepRemoved(db);
+      console.log(`[Cron] Removed-video sweep: ${JSON.stringify(swept)}`);
+      for (const p of db.getProfiles().filter(p => !db.isAdultProfile(p.id))) {
+        const r = await kidUpkeep.prereviewKidChannels(db, reviewGate, p.id);
+        console.log(`[Cron] Pre-checked ${p.name}'s channel videos: ${JSON.stringify(r)}`);
+      }
+    } catch (err) {
+      console.error('[Cron] Kid upkeep failed:', err.message);
     }
 
     db.finishCronRun(runId, stats);
@@ -159,6 +189,43 @@ async function runNightlyJob() {
     return { success: false, error: err.message };
   } finally {
     isRunning = false;
+  }
+}
+
+async function reviewPendingImports(stats, deps = {}) {
+  const _db = deps.db || db;
+  const _gate = deps.reviewGate || reviewGate;
+  const delayMs = deps.delayMs ?? 1200;
+  const review = deps.review; // test hook; defaults to the strict LLM review
+
+  const pending = _db.getDb().prepare(`
+    SELECT * FROM videos WHERE status = 'approved' AND needs_llm_review = 1
+  `).all();
+  if (pending.length === 0) return;
+
+  const profiles = _db.getProfiles();
+  console.log(`[Cron] LLM-reviewing ${pending.length} search-imported videos for ${profiles.length} profile(s)`);
+  for (const video of pending) {
+    const results = [];
+    for (const profile of profiles) {
+      results.push({
+        profileId: profile.id,
+        ...(await _gate.reviewForProfile(_db, video, profile.id, { timeoutMs: 30000, ...(review ? { review } : {}) })),
+      });
+    }
+    if (results.some(r => r.verdict === 'error')) {
+      // Leave needs_llm_review = 1 so it stays gated and is retried next run.
+      if (delayMs) await new Promise(r => setTimeout(r, delayMs));
+      continue;
+    }
+    if (results.length > 0 && results.every(r => r.verdict === 'rejected')) {
+      const youngest = _gate.youngestProfile(_db);
+      const pick = results.find(r => youngest && r.profileId === youngest.profileId) || results[0];
+      _db.updateVideoStatus(video.video_id, 'rejected', `LLM: ${pick.reason || 'inappropriate content'}`);
+      stats.rejected++;
+    }
+    _db.getDb().prepare('UPDATE videos SET needs_llm_review = 0 WHERE video_id = ?').run(video.video_id);
+    if (delayMs) await new Promise(r => setTimeout(r, delayMs));
   }
 }
 
@@ -265,36 +332,134 @@ async function processVideo(videoData, filterRules, stats, isRecommended, source
     return;
   }
 
-  // Pass 2: LLM appropriateness + tag extraction
-  if (llmState && llmState.calls < llmState.cap) {
-    llmState.calls++;
+  // Pass 2: LLM appropriateness + tag extraction. Never approves unchecked:
+  // over the cap or on an LLM error the video stays pending for a later run.
+  const topicCategories = parseTopicCategories(enrichedVideo.topicCategories || []);
+  const creatorTags = Array.isArray(enrichedVideo.tags) ? enrichedVideo.tags : [];
+  await llmReviewChannelVideo(enrichedVideo, videoData._profileId || null, stats, llmState, { topicCategories, creatorTags });
 
-    // Load child profile if available (attached by runNightlyJob per profile)
-    const childProfileRow = videoData._profileId ? db.getChildProfile(videoData._profileId) : null;
-    const childProfile = childProfileRow?.markdown || null;
-
-    // Parse YouTube topicCategories if present
-    const topicCategories = parseTopicCategories(enrichedVideo.topicCategories || []);
-    const creatorTags = Array.isArray(enrichedVideo.tags) ? enrichedVideo.tags : [];
-
-    const llmResult = await runLlmCheck(enrichedVideo, { childProfile, topicCategories, creatorTags });
-
-    if (!llmResult.approved) {
-      db.updateVideoStatus(videoId, 'rejected', `LLM: ${llmResult.reason || 'inappropriate content'}`);
-      stats.rejected++;
-      return;
+  // One-child transcript word-count rules (all-profile ones ran in Pass 1).
+  if (fullData && fullData.transcript) {
+    try { transcriptRules.applyToVideo(db, videoId); } catch (err) {
+      console.error(`[Cron] transcript rules failed for ${videoId}:`, err.message);
     }
+  }
+}
 
-    // Store tags for approved videos
-    if (llmResult.tags.length > 0) {
-      db.insertVideoTags(videoId, llmResult.tags);
+/**
+ * LLM-review one channel video and set its status. Fails closed:
+ *  - LLM call budget exhausted (or no budget given) → stays 'pending' (unplayable)
+ *  - LLM error / timeout / missing key / unparseable → stays 'pending'
+ *  - approved → 'approved' (+ tags), rejected → 'rejected'
+ * Pending videos are picked up again by reviewPendingChannelVideos next run.
+ *
+ * @returns {Promise<'approved'|'rejected'|'deferred'>}
+ */
+async function llmReviewChannelVideo(video, profileId, stats, llmState, extra = {}, deps = {}) {
+  const _db = deps.db || db;
+  const _check = deps.runLlmCheck || llm.runLlmCheck;
+  const videoId = video.video_id;
+
+  if (!llmState || llmState.calls >= llmState.cap) {
+    if (llmState && !llmState.capLogged) {
+      llmState.capLogged = true;
+      console.warn(`[Cron] LLM cap of ${llmState.cap} reached — remaining videos stay pending until a later run reviews them`);
     }
-  } else if (llmState && llmState.calls === llmState.cap) {
-    console.warn(`[Cron] LLM cap of ${llmState.cap} reached — remaining videos will skip LLM check`);
+    if (stats) stats.deferred = (stats.deferred || 0) + 1;
+    return 'deferred';
+  }
+  llmState.calls++;
+
+  // Judge for the profile this video is being pulled for; with no profile (or
+  // an empty one) fall back to the youngest child, never an older default.
+  const who = reviewGate.resolveReviewProfile(_db, profileId);
+  const llmResult = await _check(video, {
+    childProfile: who.markdown,
+    safetyNotes: who.safetyNotes,
+    age: who.age,
+    topicCategories: extra.topicCategories || [],
+    creatorTags: extra.creatorTags || [],
+  });
+
+  if (llmResult.error) {
+    console.warn(`[Cron] LLM review failed for ${videoId}, leaving it pending: ${llmResult.error}`);
+    if (stats) stats.deferred = (stats.deferred || 0) + 1;
+    return 'deferred';
   }
 
-  db.updateVideoStatus(videoId, 'approved');
-  stats.approved++;
+  // Cache the verdict for the child it was judged for, under the current rules,
+  // so that child's first play doesn't check the same video again.
+  if (profileId && who.profileId === Number(profileId)) {
+    reviewGate.saveVerdict(_db, {
+      videoId, profileId: Number(profileId), verdict: llmResult.approved ? 'approved' : 'rejected',
+      reason: llmResult.approved ? null : (llmResult.reason || 'not appropriate'),
+      tags: llmResult.tags, age: who.age, profileSource: who.source,
+    });
+  }
+
+  if (!llmResult.approved) {
+    _db.updateVideoStatus(videoId, 'rejected', `LLM: ${llmResult.reason || 'inappropriate content'}`);
+    if (stats) stats.rejected++;
+    return 'rejected';
+  }
+
+  if (llmResult.tags && llmResult.tags.length > 0) {
+    _db.insertVideoTags(videoId, llmResult.tags);
+  }
+  _db.updateVideoStatus(videoId, 'approved');
+  if (stats) stats.approved++;
+  return 'approved';
+}
+
+/**
+ * Review channel videos stuck in 'pending' (deferred by the LLM cap or an LLM
+ * error in an earlier run; videoExists() means the normal ingest never sees them
+ * again). Judged for the youngest child whose whitelist includes the channel.
+ * Stops when the shared LLM budget runs out; the rest wait for the next run.
+ */
+async function reviewPendingChannelVideos(stats, llmState, deps = {}) {
+  const _db = deps.db || db;
+  const _filter = deps.filter || filter;
+  const raw = _db.getDb();
+
+  const pending = raw.prepare(`
+    SELECT * FROM videos
+    WHERE status = 'pending' AND COALESCE(needs_llm_review, 0) = 0
+    ORDER BY published_at DESC
+  `).all();
+  if (pending.length === 0) return { reviewed: 0, remaining: 0 };
+  console.log(`[Cron] ${pending.length} channel video(s) pending LLM review from earlier runs`);
+
+  const ages = new Map();
+  const profileAge = (pid) => {
+    if (!ages.has(pid)) ages.set(pid, reviewGate.resolveReviewProfile(_db, pid).age);
+    return ages.get(pid);
+  };
+  const forChannel = raw.prepare(`
+    SELECT c.profile_id FROM channels c JOIN profiles p ON p.id = c.profile_id
+    WHERE c.channel_id = ? AND c.whitelisted = 1 AND p.kind = 'kid'
+  `);
+
+  let reviewed = 0;
+  for (const video of pending) {
+    if (!llmState || llmState.calls >= llmState.cap) break;
+
+    const pids = video.channel_id ? forChannel.all(video.channel_id).map(r => r.profile_id) : [];
+    const profileId = pids.length
+      ? pids.reduce((a, b) => (profileAge(b) < profileAge(a) ? b : a))
+      : null;
+
+    const rule = _filter.runFilterPass(video, _db.getFilterRules(profileId));
+    if (rule.rejected) {
+      _db.updateVideoStatus(video.video_id, 'rejected', rule.reason);
+      if (stats) stats.rejected++;
+      continue;
+    }
+
+    const outcome = await llmReviewChannelVideo(video, profileId, stats, llmState, {}, deps);
+    if (outcome !== 'deferred') reviewed++;
+  }
+  return { reviewed, remaining: pending.length - reviewed };
 }
 
 async function backfillChannel(channel, profileId, llmState) {
@@ -329,6 +494,7 @@ async function sourceEnrichmentTopics(profile, stats, deps = {}) {
 
   const topics = _db.getActiveEnrichmentTopics(profile.id);
   const rules = _db.getFilterRules(profile.id);
+  const imported = [];
   for (const topic of topics) {
     let videos = [];
     try {
@@ -352,9 +518,25 @@ async function sourceEnrichmentTopics(profile, stats, deps = {}) {
         needs_llm_review: 1,
         discovery_source: 'enrichment',
       });
+      imported.push(video.video_id);
       stats.approved = (stats.approved || 0) + 1;
     }
   }
+  // Transcripts for the new imports, in the background (a couple at a time);
+  // the transcript word-count rules apply as each one lands.
+  if (imported.length) {
+    try { (deps.transcriptFetcher || transcriptRules.backgroundFetcher()).enqueue(imported); } catch (err) {
+      console.error('[Enrichment] transcript prefetch failed:', err.message);
+    }
+  }
+}
+
+// Record a Google failure in sync status (invalid_grant -> expired, 403 Access
+// forbidden -> forbidden, no token -> not_connected) and pass it on.
+function googleFailed(profile, err) {
+  const state = syncStatus.noteGoogleError(profile.id, err);
+  if (state === 'expired') console.warn(`[Cron] Google login expired for ${profile.name}: ${err.message}`);
+  return err;
 }
 
 async function syncSubscriptions(profile) {
@@ -365,13 +547,26 @@ async function syncSubscriptions(profile) {
   if (existingChannels.length > 0) {
     const lastSync = existingChannels[0].last_synced;
     if (lastSync && new Date(lastSync).getTime() > oneDayAgo) {
-      console.log(`[Cron] Subscriptions recently synced for ${profile.name}, skipping`);
+      console.log(`[Cron] Subscriptions recently synced for ${profile.name}, skipping (login check only)`);
+      // Still check the login every night so an expiry shows up within a day.
+      try {
+        await youtube.checkConnection(profile.id);
+      } catch (err) {
+        throw googleFailed(profile, err);
+      }
+      syncStatus.setGoogle(profile.id, 'ok');
       return;
     }
   }
 
   console.log(`[Cron] Syncing subscriptions for ${profile.name}`);
-  const subs = await youtube.getSubscriptions(profile.id);
+  let subs;
+  try {
+    subs = await youtube.getSubscriptions(profile.id);
+  } catch (err) {
+    throw googleFailed(profile, err);
+  }
+  syncStatus.setGoogle(profile.id, 'ok');
   console.log(`[Cron] Got ${subs.length} subscriptions`);
 
   for (const sub of subs) {
@@ -388,15 +583,22 @@ async function syncSubscriptions(profile) {
 async function discoverFromHistory(profile, stats, llmState) {
   // Scrape the last ~100 watched video IDs from the YouTube history page.
   // This uses a saved Playwright browser session (see backend/scripts/setup-session.js).
-  // If no session file exists for this profile the step is silently skipped.
-  let videoIds;
+  // What the page showed (ok / expired / no_session) lands in sync status, so
+  // a dead login shows up as an alert instead of an empty step.
+  let result;
   try {
-    videoIds = await scrapeWatchHistory(profile.id, 100);
+    result = await historyScraper.readWatchHistory(profile.id, 100);
   } catch (err) {
+    // Page didn't load: says nothing about the login, keep the last state.
     console.warn(`[Cron] History scrape failed for ${profile.name}: ${err.message}`);
+    syncStatus.noteHistoryError(profile.id, err);
     return;
   }
+  if (result.state) syncStatus.setHistory(profile.id, result.state, result.error);
+  else if (result.error) syncStatus.noteHistoryError(profile.id, result.error);
+  if (result.state === 'expired') console.warn(`[Cron] YouTube login expired for ${profile.name}: ${result.error}`);
 
+  const videoIds = result.videoIds || [];
   if (!videoIds.length) return;
 
   // Filter to IDs not yet in the database
@@ -460,4 +662,7 @@ function scheduleJob() {
   });
 }
 
-module.exports = { runNightlyJob, scheduleJob, syncSubscriptions, backfillChannel, sourceEnrichmentTopics };
+module.exports = {
+  runNightlyJob, scheduleJob, syncSubscriptions, backfillChannel, sourceEnrichmentTopics, reviewPendingImports,
+  processVideo, llmReviewChannelVideo, reviewPendingChannelVideos, discoverFromHistory,
+};

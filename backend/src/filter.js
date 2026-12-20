@@ -55,12 +55,80 @@ function applyChannelFilter(video, rules) {
   return { rejected: false };
 }
 
+/**
+ * Pass 1c: Transcript word-count rules (rule_type 'transcript_count').
+ * `value` is a word stem; every word that starts with it counts once
+ * ("stupid" counts stupid, stupider, stupidly, stupidhead; not "stupendous").
+ * A video whose transcript has `threshold` (default 3) or more is blocked.
+ */
+const DEFAULT_TRANSCRIPT_THRESHOLD = 3;
+
+function countStem(text, stem) {
+  if (!text || !stem) return 0;
+  const escaped = String(stem).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (!escaped) return 0;
+  const m = String(text).match(new RegExp(`\\b${escaped}[a-z]*\\b`, 'gi'));
+  return m ? m.length : 0;
+}
+
+// Transcripts stored before parseSrt dropped rolling-caption repeats hold every
+// auto-caption line ~3 times in a row ("A A A B B B"). Collapse a run of 3-20
+// words that repeats straight after itself, so each spoken word counts once.
+// Shorter repeats ("stupid stupid stupid") are real speech and are kept.
+const MIN_REPEAT = 3;
+const MAX_REPEAT = 20;
+function collapseRepeats(text) {
+  if (!text) return text;
+  const words = String(text).split(/\s+/).filter(Boolean);
+  const norm = words.map(w => w.toLowerCase().replace(/[^a-z0-9']/g, ''));
+  const same = (a, b, k) => {
+    for (let j = 0; j < k; j++) if (norm[a + j] !== norm[b + j]) return false;
+    return true;
+  };
+  const out = [];
+  let i = 0;
+  while (i < words.length) {
+    let k = 0;
+    for (let len = MIN_REPEAT; len <= MAX_REPEAT && i + 2 * len <= words.length; len++) {
+      if (same(i, i + len, len)) { k = len; break; }
+    }
+    if (!k) { out.push(words[i]); i++; continue; }
+    for (let j = 0; j < k; j++) out.push(words[i + j]);
+    let next = i + k;
+    while (next + k <= words.length && same(i, next, k)) next += k;
+    i = next;
+  }
+  return out.join(' ');
+}
+
+function transcriptHit(video, rules) {
+  if (!video || !video.transcript) return null;
+  const counted = rules.filter(r => r.rule_type === 'transcript_count');
+  if (counted.length === 0) return null;
+  let text = null; // collapsed lazily: only when the word is there at all
+  for (const rule of counted) {
+    const threshold = rule.threshold || DEFAULT_TRANSCRIPT_THRESHOLD;
+    if (countStem(video.transcript, rule.value) < threshold) continue;
+    if (text === null) text = collapseRepeats(video.transcript);
+    const count = countStem(text, rule.value);
+    if (count >= threshold) {
+      return { rule, count, reason: `Said "${rule.value}" ${count} times` };
+    }
+  }
+  return null;
+}
+
 function runFilterPass(video, rules) {
   const channelResult = applyChannelFilter(video, rules);
   if (channelResult.rejected) return channelResult;
 
   const keywordResult = applyKeywordFilter(video, rules);
   if (keywordResult.rejected) return keywordResult;
+
+  // Only all-profile transcript rules reject outright here (this pass sets the
+  // global status); a one-child rule is applied per child by transcriptRules.
+  const hit = transcriptHit(video, rules.filter(r => r.profile_id == null));
+  if (hit) return { rejected: true, reason: hit.reason };
 
   return { rejected: false };
 }
@@ -121,4 +189,7 @@ function isLive(video) {
   return false;
 }
 
-module.exports = { runFilterPass, applyKeywordFilter, applyChannelFilter, isShort, isLive };
+module.exports = {
+  runFilterPass, applyKeywordFilter, applyChannelFilter, isShort, isLive,
+  countStem, collapseRepeats, transcriptHit, DEFAULT_TRANSCRIPT_THRESHOLD,
+};

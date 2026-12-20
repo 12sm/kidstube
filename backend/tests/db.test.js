@@ -324,9 +324,12 @@ describe('search history', () => {
     db.saveSearchQuery(1, 'bluey');
     db.saveSearchQuery(1, 'peppa pig');
     db.saveSearchQuery(1, 'bluey'); // re-searching bluey bumps it to top
+    // getSearchHistory returns rich rows ({query, raw_speech, searched_at});
+    // getSearchHistoryQueries is the strings-only variant.
     const history = db.getSearchHistory(1);
-    expect(history[0]).toBe('bluey');
-    expect(history[1]).toBe('peppa pig');
+    expect(history[0].query).toBe('bluey');
+    expect(history[1].query).toBe('peppa pig');
+    expect(db.getSearchHistoryQueries(1)).toEqual(['bluey', 'peppa pig']);
   });
 
   test('deleteSearchQuery removes the entry', () => {
@@ -495,6 +498,24 @@ describe('getEnrichmentCandidates', () => {
   });
 });
 
+describe('getEnrichmentCandidates channel diversity', () => {
+  const setWl = (cid, pid, wl) => db.getDb().prepare('INSERT OR IGNORE INTO channels (channel_id, profile_id, channel_name, whitelisted) VALUES (?,?,?,?)').run(cid, pid, cid, wl);
+  test('one flooded enrichment channel cannot monopolize the top candidates', () => {
+    seedProfile(db, { id: 6 });
+    setWl('solar', 6, 1);
+    db.addEnrichmentSource({ profile_id: 6, type: 'channel', value: 'solar', label: 'SolarBalls' });
+    // One enrichment channel floods 20 videos...
+    for (let i = 0; i < 20; i++) seedVideo(db, { video_id: 's' + i, channel_id: 'solar', title: 'Planets ' + i });
+    // ...while five other non-gaming whitelisted channels each have a single video.
+    for (const ch of ['a', 'b', 'c', 'd', 'e']) { setWl(ch, 6, 1); seedVideo(db, { video_id: 'o' + ch, channel_id: ch, title: 'Show ' + ch }); }
+    const top = db.getEnrichmentCandidates(6, 6, []);
+    const channels = new Set(top.map(v => v.channel_id));
+    // The top slice must span channels so the composer's per-channel cap can't
+    // starve enrichment down to a single source. (Was 1 before channel round-robin.)
+    expect(channels.size).toBeGreaterThanOrEqual(5);
+  });
+});
+
 describe('getEnrichmentCandidates growth priority', () => {
   test('enrichment-channel videos rank ahead of plain alternatives even with subscription discovery_source', () => {
     seedProfile(db, { id: 6 });
@@ -562,5 +583,64 @@ describe('searchApprovedVideos', () => {
     seedVideo(db, { video_id: 'vWL', channel_id: 'chWL', channel_name: 'Whitelisted Chan', title: 'Robot Cars' });
     const out = db.searchApprovedVideos(5, 'Robot Cars');
     expect(out[0].video_id).toBe('vWL');
+  });
+});
+
+describe('applyCompletionToInterests', () => {
+  const setup = () => {
+    seedProfile(db, { id: 6 });
+    seedVideo(db, { video_id: 'v1', duration_seconds: 600 });
+    seedTag(db, 'v1', 'astronomy');
+    seedTag(db, 'v1', 'science');
+    db.upsertWatchHistory(6, 'v1', 590, 600);
+  };
+  const weight = (tag) => db.getDb()
+    .prepare("SELECT weight FROM profile_interests WHERE profile_id = 6 AND tag = ? AND source = 'behavior'")
+    .get(tag)?.weight ?? 0;
+
+  test('scores a completed video once', () => {
+    setup();
+    expect(db.applyCompletionToInterests(6, 'v1', 590, 600)).toBe(true);
+    expect(weight('astronomy')).toBeCloseTo(1.0);
+    expect(weight('science')).toBeCloseTo(1.0);
+  });
+
+  test('ignores repeat heartbeats on the same video', () => {
+    setup();
+    db.applyCompletionToInterests(6, 'v1', 590, 600);
+    // The progress endpoint keeps firing every 15s while the player sits open.
+    for (let i = 0; i < 50; i++) db.applyCompletionToInterests(6, 'v1', 600, 600);
+    expect(weight('astronomy')).toBeCloseTo(1.0);
+  });
+
+  test('a re-watch on a later day scores again', () => {
+    setup();
+    db.applyCompletionToInterests(6, 'v1', 590, 600);
+    // Backdate the claim to yesterday, as if the first watch were then.
+    db.getDb().prepare(
+      "UPDATE watch_history SET interest_scored_on = DATE('now', '-1 day') WHERE profile_id = 6 AND video_id = 'v1'"
+    ).run();
+    expect(db.applyCompletionToInterests(6, 'v1', 590, 600)).toBe(true);
+    expect(weight('astronomy')).toBeCloseTo(2.0);
+  });
+
+  test('does not score below 80% completion', () => {
+    seedProfile(db, { id: 6 });
+    seedVideo(db, { video_id: 'v2', duration_seconds: 600 });
+    seedTag(db, 'v2', 'astronomy');
+    db.upsertWatchHistory(6, 'v2', 100, 600);
+    expect(db.applyCompletionToInterests(6, 'v2', 100, 600)).toBe(false);
+    expect(weight('astronomy')).toBe(0);
+  });
+
+  test('a video that later reaches 80% still scores', () => {
+    seedProfile(db, { id: 6 });
+    seedVideo(db, { video_id: 'v3', duration_seconds: 600 });
+    seedTag(db, 'v3', 'animals');
+    db.upsertWatchHistory(6, 'v3', 100, 600);
+    db.applyCompletionToInterests(6, 'v3', 100, 600);   // too early
+    db.upsertWatchHistory(6, 'v3', 550, 600);
+    expect(db.applyCompletionToInterests(6, 'v3', 550, 600)).toBe(true);
+    expect(weight('animals')).toBeCloseTo(1.0);
   });
 });

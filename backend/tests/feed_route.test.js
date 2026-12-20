@@ -1,6 +1,7 @@
 const { setupTestDb, seedProfile, seedVideo, seedTag, seedInterest, teardownTestDb } = require('./helpers/testDb');
 const dietMonitor = require('../src/dietMonitor');
 const feedComposer = require('../src/feedComposer');
+const C = require('../src/feedConstants');
 
 let db;
 beforeAll(() => { db = setupTestDb(); });
@@ -27,7 +28,7 @@ test('all-gaming diet escalates ratio and composer injects enrichment', () => {
 
   const info = dietMonitor.getEnrichmentRatio(6);
   expect(info.gamingFraction).toBeCloseTo(1.0);
-  expect(info.ratio).toBeCloseTo(0.50);
+  expect(info.ratio).toBeCloseTo(C.ENRICHMENT_MAX);
 
   const raw = db.getApprovedFeed(6, 0, 100, []);
   const gamingSet = new Set(db.getGamingVideoIds(raw.map(v => v.video_id)));

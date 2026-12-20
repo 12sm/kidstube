@@ -37,7 +37,10 @@ async function parseRssFeed(xmlData) {
       thumbnail_url: entry['media:group']?.['media:thumbnail']?.url || null,
       channel_id: entry['yt:channelId'] || null,
       channel_name: entry.author?.name || '',
-      published_at: entry.published || null
+      published_at: entry.published || null,
+      // Shorts link to /shorts/<id>, normal videos to /watch?v=<id>. With
+      // mergeAttrs, entry.link is one object or an array of them.
+      is_short: [].concat(entry.link || []).some(l => /\/shorts\//.test(typeof l === 'string' ? l : (l && l.href) || '')),
     })).filter(v => v.video_id);
   } catch (err) {
     console.error('RSS parse error:', err.message);
@@ -80,4 +83,4 @@ async function getAllNewVideos(channels, db) {
   return results;
 }
 
-module.exports = { getRecentVideosForChannel, getAllNewVideos };
+module.exports = { fetchChannelFeed, parseRssFeed, getRecentVideosForChannel, getAllNewVideos };

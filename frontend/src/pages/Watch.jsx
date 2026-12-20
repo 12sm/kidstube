@@ -2,6 +2,8 @@ import React, { useContext, useEffect, useRef, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { ProfileContext } from '../App.jsx';
 import { usePlayerContext } from '../contexts/PlayerContext.jsx';
+import { useDownloads } from '../contexts/DownloadsContext.jsx';
+import { recordWatch } from '../lib/watchQueue.js';
 import VideoCard from '../components/VideoCard.jsx';
 
 // Report watch progress to backend every 15s
@@ -36,6 +38,8 @@ export default function Watch() {
   const { videoId }  = useParams();
   const { profileId } = useContext(ProfileContext);
   const { openVideo, setNextVideo, setRelatedVideos, fullscreen } = usePlayerContext();
+  const { manifest, downloadedIds, isDownloaded, online, isFlagged, flag, unflag } = useDownloads() || { manifest: { items: [] }, downloadedIds: [], isDownloaded: () => false, online: true, isFlagged: () => false, flag: () => {}, unflag: () => {} };
+  const saved = isFlagged(videoId);
   const navigate      = useNavigate();
   // On iPad (lg:) use the actual iOS safe-area-inset-top; on mobile use the fixed header height
   const [topPad] = useState(() =>
@@ -89,33 +93,53 @@ export default function Watch() {
 
   useEffect(() => {
     if (!videoId) return;
-    fetch(`/api/related/${videoId}?profile_id=${profileId}`)
-      .then(r => r.json())
-      .then(data => {
-        const videos = data.videos || [];
-        setRelated(videos);
-        setRelatedFilter('all');
-        if (videos.length > 0) setNextVideo(videos[0]);
-        setRelatedVideos(videos);
-        // Scroll both panels to top once new recommendations are ready —
-        // fires together with the content swap so there's no stale-content flash.
-        mobileScrollRef.current?.scrollTo({ top: 0 });
-        sidebarScrollRef.current?.scrollTo({ top: 0 });
-      })
-      .catch(() => {});
-  }, [videoId, setNextVideo]);
+
+    const applyRelated = (videos) => {
+      setRelated(videos);
+      setRelatedFilter('all');
+      if (videos.length > 0) setNextVideo(videos[0]);
+      setRelatedVideos(videos);
+      // Scroll both panels to top once new recommendations are ready —
+      // fires together with the content swap so there's no stale-content flash.
+      mobileScrollRef.current?.scrollTo({ top: 0 });
+      sidebarScrollRef.current?.scrollTo({ top: 0 });
+    };
+
+    // Offline: build the "watch another" shelf from the downloaded manifest
+    // instead of hitting the network. Watching a downloaded video while still
+    // ONLINE should still get real /api/related recommendations — restricting
+    // to downloads in that case needlessly shrank "up next" to whatever
+    // happened to be saved for offline use.
+    if (!online) {
+      const offlineVideos = (manifest.items || [])
+        .filter(v => v.video_id !== videoId && downloadedIds.includes(v.video_id));
+      applyRelated(offlineVideos);
+    } else {
+      fetch(`/api/related/${videoId}?profile_id=${profileId}`)
+        .then(r => r.json())
+        .then(data => applyRelated(data.videos || []))
+        .catch(() => {});
+    }
+  }, [videoId, profileId, setNextVideo, manifest, downloadedIds, online]);
 
   // Record watch progress — first write happens at the 15s interval tick
   useEffect(() => {
     if (!videoId || !profileId) return;
+    // Downloaded videos are recorded by MiniPlayer's native <video> element
+    // (the YouTube iframe postMessage this effect listens for never fires for
+    // them). Bail out here so this effect's periodic {progress:0,duration:0}
+    // save can't clobber the real progress MiniPlayer just wrote.
+    if (isDownloaded(videoId)) return;
 
+    // Only write when playback actually advanced. The timer keeps ticking while
+    // the video is paused or finished, and re-posting the same position churns
+    // watch_history and re-fires the backend's completion signal.
+    let lastSaved = -1;
     const save = () => {
       const { current, duration } = progressRef.current;
-      fetch('/api/watch-history', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ profile_id: profileId, video_id: videoId, progress_seconds: current, duration_seconds: duration })
-      }).catch(() => {});
+      if (current === lastSaved) return;
+      lastSaved = current;
+      recordWatch(profileId, videoId, current, duration);
     };
 
     // Listen for YouTube iframe time updates + video end
@@ -147,7 +171,7 @@ export default function Watch() {
       window.removeEventListener('message', onMessage);
       save();
     };
-  }, [videoId, profileId]);
+  }, [videoId, profileId, downloadedIds]);
 
   if (!profileId) return null;
 
@@ -283,12 +307,17 @@ export default function Watch() {
                   <span className="text-yt-text text-sm font-medium">Share</span>
                 </button>
 
-                {/* Save */}
-                <button className="flex items-center gap-1.5 bg-yt-card rounded-full px-4 py-2 flex-shrink-0">
-                  <svg viewBox="0 0 24 24" className="w-[18px] h-[18px] fill-yt-text flex-shrink-0">
-                    <path d="M17 3H7c-1.1 0-2 .9-2 2v16l7-3 7 3V5c0-1.1-.9-2-2-2z"/>
+                {/* Save for download */}
+                <button
+                  onClick={() => saved ? unflag(videoId) : flag(videoId)}
+                  className={`flex items-center gap-1.5 rounded-full px-4 py-2 flex-shrink-0 ${saved ? 'bg-yt-text text-yt-bg' : 'bg-yt-card text-yt-text'}`}
+                >
+                  <svg viewBox="0 0 24 24" className={`w-[18px] h-[18px] flex-shrink-0 ${saved ? 'fill-yt-bg' : 'fill-yt-text'}`}>
+                    {saved
+                      ? <path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/>
+                      : <path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/>}
                   </svg>
-                  <span className="text-yt-text text-sm font-medium">Save</span>
+                  <span className="text-sm font-medium">{saved ? 'Saved' : 'Save'}</span>
                 </button>
               </div>
 

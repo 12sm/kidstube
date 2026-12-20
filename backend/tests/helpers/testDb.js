@@ -39,6 +39,13 @@ function seedInterest(db, profileId, tag, weight, source = 'behavior') {
 
 function teardownTestDb(db) {
   // Delete in FK-safe order (children before parents)
+  db.getDb().prepare('DELETE FROM sync_status').run();
+  db.getDb().prepare('DELETE FROM channel_music').run();
+  db.getDb().prepare('DELETE FROM channel_watch_log').run();
+  db.getDb().prepare('DELETE FROM channel_limit_settings').run();
+  db.getDb().prepare('DELETE FROM channel_limit_overrides').run();
+  db.getDb().prepare('DELETE FROM offline_flags').run();
+  db.getDb().prepare('DELETE FROM offline_stash').run();
   db.getDb().prepare('DELETE FROM enrichment_sources').run();
   db.getDb().prepare('DELETE FROM search_queries').run();
   db.getDb().prepare('DELETE FROM profile_interests').run();

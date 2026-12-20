@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Routes, Route, useNavigate, Link } from 'react-router-dom';
 import Insights from './Insights';
+import { useDownloads } from '../contexts/DownloadsContext.jsx';
 
 // Simple admin auth — JWT stored in cookie by backend, checked here
 function useAdminAuth() {
@@ -20,6 +21,33 @@ function useAdminAuth() {
   }, []);
 
   return { authed, setAuthed, checking };
+}
+
+// Warning at the top of the parent area when a kid's YouTube or Google login
+// stopped working (see GET /api/sync-status). Hidden when all is well or the
+// check itself fails.
+function SyncAlerts() {
+  const [alerts, setAlerts] = useState([]);
+
+  useEffect(() => {
+    let alive = true;
+    fetch('/api/sync-status', { credentials: 'include' })
+      .then(r => (r.ok ? r.json() : { profiles: [] }))
+      .then(d => {
+        if (alive) setAlerts((d.profiles || []).filter(p => p.alert).map(p => ({ id: p.id, text: p.alert })));
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, []);
+
+  if (!alerts.length) return null;
+  return (
+    <div role="alert" className="mx-4 mt-3 rounded-lg border border-yellow-500 bg-yellow-500/15 px-4 py-3 text-sm text-yellow-100">
+      <p className="font-semibold text-yellow-300 mb-1">Sync problem</p>
+      {alerts.map(a => <p key={a.id}>{a.text}</p>)}
+      <p className="mt-1 text-yellow-200/80 text-xs">Until it's fixed, new channels and history from YouTube won't come in.</p>
+    </div>
+  );
 }
 
 function AdminLogin({ onLogin }) {
@@ -586,6 +614,7 @@ function VideoLibrary() {
               ['shorts',  'Shorts'],
               ['live',    'Live'],
               ['keyword', 'Keyword'],
+              ['transcript', 'Word count'],
               ['llm',     'LLM'],
               ['manual',  'Manual'],
             ].map(([key, label]) => (
@@ -1052,6 +1081,11 @@ function FilterRules() {
   const [newKeyword, setNewKeyword] = useState('');
   const [scope, setScope] = useState('all');
   const [ruleProfileId, setRuleProfileId] = useState('');
+  // 'keyword_block': block if the word appears anywhere in the chosen field.
+  // 'transcript_count': block if the transcript says the word (any form) N+ times.
+  const [ruleType, setRuleType] = useState('keyword_block');
+  const [threshold, setThreshold] = useState(3);
+  const [error, setError] = useState('');
 
   const load = () => {
     fetch('/api/admin/rules', { credentials: 'include' })
@@ -1073,17 +1107,25 @@ function FilterRules() {
   const addRule = async (e) => {
     e.preventDefault();
     if (!newKeyword.trim()) return;
-    await fetch('/api/admin/rules', {
+    setError('');
+    const counted = ruleType === 'transcript_count';
+    const res = await fetch('/api/admin/rules', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'include',
       body: JSON.stringify({
-        rule_type: 'keyword_block',
+        rule_type: ruleType,
         value: newKeyword.trim(),
-        scope,
+        scope: counted ? 'transcript' : scope,
+        threshold: counted ? parseInt(threshold) : undefined,
         profile_id: ruleProfileId ? parseInt(ruleProfileId) : null
       })
     });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setError(data.error || 'Could not add rule');
+      return;
+    }
     setNewKeyword('');
     load();
   };
@@ -1096,24 +1138,45 @@ function FilterRules() {
   return (
     <div className="p-6">
       <h2 className="text-xl font-semibold text-yt-text mb-4">Filter Rules</h2>
-      <form onSubmit={addRule} className="flex flex-wrap gap-2 mb-6">
+      <form onSubmit={addRule} className="flex flex-wrap gap-2 mb-2">
+        <select
+          value={ruleType}
+          onChange={e => setRuleType(e.target.value)}
+          className="bg-yt-card border border-yt-border rounded-lg px-3 py-2 text-yt-text text-sm"
+        >
+          <option value="keyword_block">Keyword</option>
+          <option value="transcript_count">Word said N+ times</option>
+        </select>
         <input
           type="text"
-          placeholder="Keyword to block..."
+          placeholder={ruleType === 'transcript_count' ? 'Word (all forms count, e.g. stupid)...' : 'Keyword to block...'}
           value={newKeyword}
           onChange={e => setNewKeyword(e.target.value)}
           className="flex-1 min-w-40 bg-yt-card border border-yt-border rounded-lg px-4 py-2 text-yt-text focus:outline-none focus:border-blue-500 text-sm"
         />
-        <select
-          value={scope}
-          onChange={e => setScope(e.target.value)}
-          className="bg-yt-card border border-yt-border rounded-lg px-3 py-2 text-yt-text text-sm"
-        >
-          <option value="all">All fields</option>
-          <option value="title">Title only</option>
-          <option value="description">Description</option>
-          <option value="transcript">Transcript</option>
-        </select>
+        {ruleType === 'transcript_count' ? (
+          <label className="flex items-center gap-2 text-yt-muted text-sm">
+            Times
+            <input
+              type="number"
+              min="1"
+              value={threshold}
+              onChange={e => setThreshold(e.target.value)}
+              className="w-20 bg-yt-card border border-yt-border rounded-lg px-3 py-2 text-yt-text text-sm"
+            />
+          </label>
+        ) : (
+          <select
+            value={scope}
+            onChange={e => setScope(e.target.value)}
+            className="bg-yt-card border border-yt-border rounded-lg px-3 py-2 text-yt-text text-sm"
+          >
+            <option value="all">All fields</option>
+            <option value="title">Title only</option>
+            <option value="description">Description</option>
+            <option value="transcript">Transcript</option>
+          </select>
+        )}
         <select
           value={ruleProfileId}
           onChange={e => setRuleProfileId(e.target.value)}
@@ -1128,6 +1191,12 @@ function FilterRules() {
           Add
         </button>
       </form>
+      <p className="text-yt-muted text-xs mb-6">
+        {ruleType === 'transcript_count'
+          ? 'Blocks a video when its transcript says the word that many times or more. Every form counts (stupid, stupider, stupidly), other words don\'t (stupendous). Only videos with captions can be checked.'
+          : 'Blocks a video when the keyword appears in the chosen field.'}
+        {error && <span className="text-red-400 ml-2">{error}</span>}
+      </p>
 
       <div className="space-y-2">
         {rules.length === 0 && <p className="text-yt-muted text-sm">No rules configured.</p>}
@@ -1135,7 +1204,9 @@ function FilterRules() {
           <div key={rule.id} className="bg-yt-surface border border-yt-border rounded-lg px-4 py-3 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2 flex-wrap min-w-0">
               <span className="text-yt-text text-sm font-medium">{rule.value}</span>
-              <span className="text-yt-muted text-xs">({rule.scope})</span>
+              {rule.rule_type === 'transcript_count'
+                ? <span className="text-yt-muted text-xs">(said {rule.threshold || 3}+ times in transcript)</span>
+                : <span className="text-yt-muted text-xs">({rule.scope})</span>}
               {rule.profile_id
                 ? <span className="text-xs bg-blue-600/20 text-blue-400 px-2 py-0.5 rounded-full">{profileName(rule.profile_id)}</span>
                 : <span className="text-xs bg-yt-card text-yt-muted px-2 py-0.5 rounded-full">All profiles</span>
@@ -1322,7 +1393,8 @@ function ChannelManager() {
   const pollRef = useRef(null);
 
   useEffect(() => {
-    fetch('/api/profiles')
+    // Kids and grown-ups: a grown-up's picked channels feed Front Row's Web tab.
+    fetch('/api/admin/profiles', { credentials: 'include' })
       .then(r => r.json())
       .then(data => {
         const profs = data.profiles || [];
@@ -1455,7 +1527,7 @@ function ChannelManager() {
                     : 'bg-yt-card text-yt-muted hover:text-yt-text'
                 }`}
               >
-                {p.name}
+                {p.name}{p.kind === 'adult' ? ' (Grown-up)' : ''}
               </button>
             ))}
           </div>
@@ -1669,9 +1741,10 @@ function ChannelManager() {
 function ProfileSetup() {
   const [profiles, setProfiles] = useState([]);
   const [newName, setNewName] = useState('');
+  const [newKind, setNewKind] = useState('kid');
 
   const load = () => {
-    fetch('/api/profiles')
+    fetch('/api/admin/profiles', { credentials: 'include' })
       .then(r => r.json())
       .then(data => setProfiles(data.profiles || []))
       .catch(() => {});
@@ -1686,9 +1759,10 @@ function ProfileSetup() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'include',
-      body: JSON.stringify({ name: newName.trim() })
+      body: JSON.stringify({ name: newName.trim(), kind: newKind })
     });
     setNewName('');
+    setNewKind('kid');
     load();
   };
 
@@ -1703,11 +1777,20 @@ function ProfileSetup() {
       <form onSubmit={createProfile} className="flex gap-2 mb-6">
         <input
           type="text"
-          placeholder="Child's name..."
+          placeholder={newKind === 'adult' ? "Grown-up's name..." : "Child's name..."}
           value={newName}
           onChange={e => setNewName(e.target.value)}
           className="flex-1 bg-yt-card border border-yt-border rounded-lg px-4 py-2 text-yt-text focus:outline-none focus:border-blue-500 text-sm"
         />
+        <select
+          value={newKind}
+          onChange={e => setNewKind(e.target.value)}
+          aria-label="Profile type"
+          className="bg-yt-card border border-yt-border rounded-lg px-3 py-2 text-yt-text focus:outline-none focus:border-blue-500 text-sm"
+        >
+          <option value="kid">Kid</option>
+          <option value="adult">Grown-up (hidden from kids)</option>
+        </select>
         <button type="submit" className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg text-sm">
           Add Profile
         </button>
@@ -1717,7 +1800,12 @@ function ProfileSetup() {
         {profiles.map(profile => (
           <div key={profile.id} className="bg-yt-surface border border-yt-border rounded-xl p-4">
             <div className="flex items-center justify-between mb-3">
-              <span className="text-yt-text font-medium">{profile.name}</span>
+              <span className="text-yt-text font-medium flex items-center gap-2">
+                {profile.name}
+                {profile.kind === 'adult' && (
+                  <span className="text-xs px-2 py-0.5 rounded-full bg-purple-700 text-white">Grown-up</span>
+                )}
+              </span>
               <span className={`text-xs px-2 py-1 rounded-full ${profile.google_connected ? 'bg-green-700 text-white' : 'bg-yt-card text-yt-muted'}`}>
                 {profile.google_connected ? 'Connected' : 'Not connected'}
               </span>
@@ -1955,6 +2043,283 @@ function InterestTagSettings({ profile }) {
   );
 }
 
+// Parent-only safety rules. Saved separately from the profile text above, so the
+// weekly rewrite never touches them; every video review enforces them.
+function SafetyNotesEditor({ profile, initial }) {
+  const [notes, setNotes]   = useState(initial);
+  const [draft, setDraft]   = useState(initial);
+  const [editing, setEditing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError]   = useState(null);
+
+  useEffect(() => { setNotes(initial); setDraft(initial); }, [initial]);
+
+  const handleSave = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      const r = await fetch(`/api/admin/child-profile/${profile.id}/safety-notes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ safety_notes: draft }),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'Save failed');
+      setNotes(d.safety_notes);
+      setDraft(d.safety_notes);
+      setEditing(false);
+    } catch (e) {
+      setError(e.message);
+    }
+    setSaving(false);
+  };
+
+  return (
+    <div className="bg-yt-card rounded-xl p-5">
+      <p className="text-yt-text font-medium text-sm">Safety rules (parent only)</p>
+      <p className="text-yt-muted text-xs mt-1 mb-3">Every video review for {profile.name} enforces these. The weekly profile update never changes them.</p>
+      {editing ? (
+        <>
+          <textarea
+            className="w-full bg-yt-surface border border-yt-border rounded-lg px-3 py-2 text-yt-text text-sm resize-none focus:outline-none focus:border-yt-muted"
+            rows={4}
+            value={draft}
+            onChange={e => setDraft(e.target.value)}
+          />
+          {error && <p className="text-yt-red text-xs mt-1">{error}</p>}
+          <div className="flex gap-2 mt-2">
+            <button onClick={handleSave} disabled={saving} className="px-4 py-1.5 bg-yt-red text-white rounded-lg text-sm disabled:opacity-50">
+              {saving ? 'Saving…' : 'Save'}
+            </button>
+            <button onClick={() => { setEditing(false); setDraft(notes); setError(null); }} className="px-4 py-1.5 bg-yt-card border border-yt-border text-yt-text rounded-lg text-sm">
+              Cancel
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <p className="text-yt-muted text-sm leading-relaxed whitespace-pre-line">{notes || 'No safety rules set.'}</p>
+          <button onClick={() => setEditing(true)} className="mt-3 px-4 py-1.5 bg-yt-card border border-yt-border text-yt-text rounded-lg text-sm">
+            Edit
+          </button>
+        </>
+      )}
+    </div>
+  );
+}
+
+// Per-channel exceptions to the variety limit (inside ChannelLimitEditor): this
+// channel gets its own "N videos every W hours", plus a feed cap for the home
+// feed and Up Next (blank = no feed limit, 0 = remove it from the feed).
+function OverrideRow({ profile, o, onSaved, onRemoved }) {
+  const toDraft = x => ({ max_videos: x.max_videos, window_hours: x.window_hours, feed_cap: x.feed_cap ?? '' });
+  const [draft, setDraft] = useState(toDraft(o));
+  const [busy, setBusy]   = useState(false);
+  const [error, setError] = useState(null);
+  const url = `/api/admin/channel-limits/${profile.id}/overrides/${encodeURIComponent(o.channel_id)}`;
+  const dirty = Number(draft.max_videos) !== o.max_videos || Number(draft.window_hours) !== o.window_hours
+    || (draft.feed_cap === '' ? null : Number(draft.feed_cap)) !== o.feed_cap;
+
+  const save = async () => {
+    setBusy(true); setError(null);
+    try {
+      const r = await fetch(url, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, credentials: 'include',
+        body: JSON.stringify({ max_videos: Number(draft.max_videos), window_hours: Number(draft.window_hours), feed_cap: draft.feed_cap === '' ? null : Number(draft.feed_cap) }),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'Save failed');
+      onSaved({ ...o, ...d.override });
+      setDraft(toDraft(d.override));
+    } catch (e) { setError(e.message); }
+    setBusy(false);
+  };
+  const remove = async () => {
+    setBusy(true); setError(null);
+    try {
+      const r = await fetch(url, { method: 'DELETE', credentials: 'include' });
+      if (!r.ok) throw new Error('Remove failed');
+      onRemoved(o.channel_id);
+    } catch (e) { setError(e.message); setBusy(false); }
+  };
+
+  const inputCls = 'w-14 bg-yt-surface border border-yt-border rounded-lg px-2 py-1 text-yt-text text-sm text-center focus:outline-none focus:border-yt-muted';
+  return (
+    <li className="text-sm text-yt-text">
+      <p>{o.channel_name}</p>
+      <div className="flex flex-wrap items-center gap-2 mt-1">
+        <input type="number" min="1" max="20" step="1" className={inputCls} value={draft.max_videos}
+               onChange={e => setDraft(d => ({ ...d, max_videos: e.target.value }))} />
+        <span className="text-yt-muted text-xs">per</span>
+        <input type="number" min="0.5" max="24" step="0.5" className={inputCls} value={draft.window_hours}
+               onChange={e => setDraft(d => ({ ...d, window_hours: e.target.value }))} />
+        <span className="text-yt-muted text-xs">hrs · feed cap</span>
+        <input type="number" min="0" max="20" step="1" placeholder="none" className={inputCls} value={draft.feed_cap}
+               onChange={e => setDraft(d => ({ ...d, feed_cap: e.target.value }))} />
+        <button onClick={save} disabled={busy || !dirty} className="px-3 py-1 bg-yt-red text-white rounded-lg text-xs disabled:opacity-50">Save</button>
+        <button onClick={remove} disabled={busy} className="px-3 py-1 bg-yt-card border border-yt-border text-yt-text rounded-lg text-xs disabled:opacity-50">Remove</button>
+      </div>
+      {error && <p className="text-yt-red text-xs mt-1">{error}</p>}
+    </li>
+  );
+}
+
+function ChannelOverrides({ profile, overrides, onChange }) {
+  const [newId, setNewId]   = useState('');
+  const [known, setKnown]   = useState([]); // this kid's channels, for the picker
+  const [busy, setBusy]     = useState(false);
+  const [error, setError]   = useState(null);
+
+  useEffect(() => {
+    fetch(`/api/subscriptions/${profile.id}`)
+      .then(r => r.json())
+      .then(d => setKnown(d.channels || []))
+      .catch(() => {});
+  }, [profile.id]);
+
+  const add = async () => {
+    const id = newId.trim();
+    if (!id) return;
+    setBusy(true); setError(null);
+    try {
+      const r = await fetch(`/api/admin/channel-limits/${profile.id}/overrides/${encodeURIComponent(id)}`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, credentials: 'include', body: '{}',
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'Add failed');
+      const name = known.find(c => c.channel_id === id)?.channel_name || id;
+      onChange([...overrides.filter(o => o.channel_id !== id), { ...d.override, channel_name: name }]);
+      setNewId('');
+    } catch (e) { setError(e.message); }
+    setBusy(false);
+  };
+
+  return (
+    <div className="mt-4 border-t border-yt-border pt-3">
+      <p className="text-yt-muted text-xs uppercase tracking-wider mb-1">Channel exceptions</p>
+      <p className="text-yt-muted text-xs mb-2">
+        A channel here uses its own limit instead of the one above. Feed cap is how many videos from
+        these channels {profile.name} can see per home feed or Up Next (blank = no limit, 0 = hide them).
+        Turning the variety limit off turns these off too.
+      </p>
+      {overrides.length > 0 && (
+        <ul className="space-y-3 mb-3">
+          {overrides.map(o => (
+            <OverrideRow key={o.channel_id + ':' + o.max_videos + ':' + o.window_hours + ':' + o.feed_cap} profile={profile} o={o}
+              onSaved={u => onChange(overrides.map(x => x.channel_id === u.channel_id ? u : x))}
+              onRemoved={id => onChange(overrides.filter(x => x.channel_id !== id))} />
+          ))}
+        </ul>
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        <input list={`known-channels-${profile.id}`} value={newId} onChange={e => setNewId(e.target.value)}
+               placeholder="Channel (pick or paste UC… id)"
+               className="flex-1 min-w-[12rem] bg-yt-surface border border-yt-border rounded-lg px-2 py-1 text-yt-text text-sm focus:outline-none focus:border-yt-muted" />
+        <datalist id={`known-channels-${profile.id}`}>
+          {known.map(c => <option key={c.channel_id} value={c.channel_id}>{c.channel_name}</option>)}
+        </datalist>
+        <button onClick={add} disabled={busy || !newId.trim()} className="px-3 py-1 bg-yt-card border border-yt-border text-yt-text rounded-lg text-xs disabled:opacity-50">
+          Add
+        </button>
+      </div>
+      {error && <p className="text-yt-red text-xs mt-2">{error}</p>}
+    </div>
+  );
+}
+
+// Channel variety limit: at most N videos from one channel in W hours. Only
+// watches of 2+ minutes count; the channel opens again when the oldest of the
+// last N ages out of the window.
+function ChannelLimitEditor({ profile }) {
+  const [saved, setSaved]   = useState(null); // { enabled, max_videos, window_hours, locked }
+  const [draft, setDraft]   = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError]   = useState(null);
+  const [note, setNote]     = useState(null);
+
+  useEffect(() => {
+    fetch('/api/admin/channel-limits', { credentials: 'include' })
+      .then(r => r.json())
+      .then(d => {
+        const mine = (d.limits || []).find(l => l.profile_id === profile.id);
+        if (mine) { setSaved(mine); setDraft({ enabled: mine.enabled, max_videos: mine.max_videos, window_hours: mine.window_hours }); }
+      })
+      .catch(() => {});
+  }, [profile.id]);
+
+  if (!saved || !draft) return null;
+
+  const dirty = draft.enabled !== saved.enabled || Number(draft.max_videos) !== saved.max_videos || Number(draft.window_hours) !== saved.window_hours;
+
+  const handleSave = async () => {
+    setSaving(true); setError(null); setNote(null);
+    try {
+      const r = await fetch(`/api/admin/channel-limits/${profile.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ enabled: draft.enabled, max_videos: Number(draft.max_videos), window_hours: Number(draft.window_hours) }),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'Save failed');
+      setSaved(s => ({ ...s, ...d.settings }));
+      setDraft({ enabled: d.settings.enabled, max_videos: d.settings.max_videos, window_hours: d.settings.window_hours });
+      setNote('Saved');
+    } catch (e) {
+      setError(e.message);
+    }
+    setSaving(false);
+  };
+
+  const inputCls = 'w-16 bg-yt-surface border border-yt-border rounded-lg px-2 py-1 text-yt-text text-sm text-center focus:outline-none focus:border-yt-muted disabled:opacity-40';
+
+  return (
+    <div className="bg-yt-card rounded-xl p-5">
+      <div className="flex items-center justify-between">
+        <p className="text-yt-text font-medium text-sm">Channel variety limit</p>
+        <label className="flex items-center gap-2 text-sm text-yt-text cursor-pointer">
+          <input type="checkbox" checked={draft.enabled} onChange={e => setDraft(d => ({ ...d, enabled: e.target.checked }))} />
+          {draft.enabled ? 'On' : 'Off'}
+        </label>
+      </div>
+      <p className="text-yt-muted text-xs mt-1 mb-3">
+        Stops {profile.name} from watching one channel over and over. Only videos watched for 2+ minutes count.
+        When the limit is hit, that channel takes a break until the oldest of those watches is older than the time window.
+      </p>
+      <div className={`flex flex-wrap items-center gap-2 text-sm text-yt-text ${draft.enabled ? '' : 'opacity-50'}`}>
+        <span>At most</span>
+        <input type="number" min="1" max="20" step="1" className={inputCls} disabled={!draft.enabled}
+               value={draft.max_videos} onChange={e => setDraft(d => ({ ...d, max_videos: e.target.value }))} />
+        <span>videos from one channel every</span>
+        <input type="number" min="0.5" max="24" step="0.5" className={inputCls} disabled={!draft.enabled}
+               value={draft.window_hours} onChange={e => setDraft(d => ({ ...d, window_hours: e.target.value }))} />
+        <span>hours</span>
+      </div>
+      {error && <p className="text-yt-red text-xs mt-2">{error}</p>}
+      <div className="flex items-center gap-3 mt-3">
+        <button onClick={handleSave} disabled={saving || !dirty} className="px-4 py-1.5 bg-yt-red text-white rounded-lg text-sm disabled:opacity-50">
+          {saving ? 'Saving…' : 'Save'}
+        </button>
+        {note && !dirty && <span className="text-yt-muted text-xs">{note}</span>}
+      </div>
+      <ChannelOverrides profile={profile} overrides={saved.overrides || []}
+                        onChange={overrides => setSaved(sv => ({ ...sv, overrides }))} />
+      {saved.enabled && saved.locked?.length > 0 && (
+        <div className="mt-4 border-t border-yt-border pt-3">
+          <p className="text-yt-muted text-xs uppercase tracking-wider mb-2">Taking a break right now</p>
+          <ul className="space-y-1">
+            {saved.locked.map(l => (
+              <li key={l.channel_id} className="text-yt-text text-sm">
+                {l.channel_name} <span className="text-yt-muted text-xs">· {l.count} watched · opens {new Date(l.unlock_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ChildProfileSection({ profile }) {
   const [profileData, setProfileData] = useState(null);
   const [editing, setEditing]         = useState(false);
@@ -2005,10 +2370,13 @@ function ChildProfileSection({ profile }) {
 
   if (!profileData) {
     return (
-      <ChildProfileSetup
-        profile={profile}
-        onComplete={(markdown) => setProfileData({ markdown, updated_by: 'parent', updated_at: new Date().toISOString() })}
-      />
+      <div className="space-y-4">
+        <ChildProfileSetup
+          profile={profile}
+          onComplete={(markdown) => setProfileData({ markdown, updated_by: 'parent', updated_at: new Date().toISOString() })}
+        />
+        <ChannelLimitEditor profile={profile} />
+      </div>
     );
   }
 
@@ -2048,6 +2416,10 @@ function ChildProfileSection({ profile }) {
         )}
       </div>
 
+      <SafetyNotesEditor profile={profile} initial={profileData.safety_notes || ''} />
+
+      <ChannelLimitEditor profile={profile} />
+
       {insights.length > 0 && (
         <div className="bg-yt-card rounded-xl p-5">
           <p className="text-yt-muted text-xs uppercase tracking-wider mb-3">Recent Observations (7 days)</p>
@@ -2077,6 +2449,269 @@ function ChildProfileSection({ profile }) {
   );
 }
 
+function TripDownloads() {
+  const [profiles, setProfiles] = useState([]);
+  const [selectedProfileId, setSelectedProfileId] = useState(null);
+  const [target, setTarget] = useState(180);
+  const [topics, setTopics] = useState('cats, animals, solar');
+  const [quality, setQuality] = useState('480p');
+  const [status, setStatus] = useState(null);
+  const [flags, setFlags] = useState([]);
+  const [deviceManifest, setDeviceManifest] = useState([]);
+  const [syncProgress, setSyncProgress] = useState(null);
+  const pollRef = useRef(null);
+  const { downloadedIds = [], syncProfileToDevice, storage } = useDownloads() || {};
+
+  useEffect(() => {
+    fetch('/api/profiles')
+      .then(r => r.json())
+      .then(async (data) => {
+        const profs = data.profiles || [];
+        setProfiles(profs);
+        if (profs.length === 0) return;
+        // Default to the most relevant profile so a parent who flagged videos as
+        // one child lands on that child (not always the first profile). Rank by
+        // pending flags first (the action they just took), then stash size.
+        let best = { id: profs[0].id, flags: -1, stash: -1 };
+        for (const p of profs) {
+          try {
+            const [f, s] = await Promise.all([
+              fetch(`/api/admin/offline/flags/${p.id}`, { credentials: 'include' }).then(r => r.json()),
+              fetch(`/api/admin/offline/status/${p.id}`, { credentials: 'include' }).then(r => r.json()),
+            ]);
+            const flags = (f.items && f.items.length) || 0;
+            const stash = (s.total) || 0;
+            if (flags > best.flags || (flags === best.flags && stash > best.stash)) {
+              best = { id: p.id, flags, stash };
+            }
+          } catch { /* ignore */ }
+        }
+        setSelectedProfileId(best.id);
+      })
+      .catch(() => {});
+  }, []);
+
+  const load = (profileId) => {
+    if (!profileId) return;
+    fetch(`/api/admin/offline/status/${profileId}`, { credentials: 'include' })
+      .then(r => r.json())
+      .then(setStatus)
+      .catch(() => {});
+  };
+
+  const loadFlags = (profileId) => {
+    if (!profileId) return;
+    fetch(`/api/admin/offline/flags/${profileId}`, { credentials: 'include' })
+      .then(r => r.json())
+      .then(d => setFlags(d.items || []))
+      .catch(() => {});
+  };
+
+  const loadDeviceManifest = (profileId) => {
+    if (!profileId) return;
+    fetch(`/api/offline/manifest/${profileId}`)
+      .then(r => r.json())
+      .then(d => setDeviceManifest(d.items || []))
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    setStatus(null);
+    setFlags([]);
+    setDeviceManifest([]);
+    load(selectedProfileId);
+    loadFlags(selectedProfileId);
+    loadDeviceManifest(selectedProfileId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedProfileId]);
+
+  useEffect(() => {
+    if (status?.building) {
+      pollRef.current = setInterval(() => load(selectedProfileId), 3000);
+      return () => clearInterval(pollRef.current);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status?.building, selectedProfileId]);
+
+  const build = () => {
+    if (!selectedProfileId) return;
+    const topicTags = topics.split(',').map(t => t.trim()).filter(Boolean);
+    fetch(`/api/admin/offline/build/${selectedProfileId}`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetMinutes: Number(target), topicTags, perChannelCap: 4, quality }),
+    }).then(() => setTimeout(() => load(selectedProfileId), 500));
+  };
+
+  const clear = () => {
+    if (!selectedProfileId) return;
+    if (!confirm('Clear this stash and delete downloaded files?')) return;
+    fetch(`/api/admin/offline/${selectedProfileId}`, { method: 'DELETE', credentials: 'include' })
+      .then(() => load(selectedProfileId));
+  };
+
+  const downloadFlagged = () => {
+    if (!selectedProfileId) return;
+    fetch(`/api/admin/offline/flags/${selectedProfileId}/download`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quality }),
+    }).then(() => setTimeout(() => { load(selectedProfileId); loadFlags(selectedProfileId); }, 500));
+  };
+
+  const removeFlag = (videoId) => {
+    if (!selectedProfileId) return;
+    fetch(`/api/offline/flag/${selectedProfileId}/${videoId}`, { method: 'DELETE', credentials: 'include' })
+      .then(() => loadFlags(selectedProfileId));
+  };
+
+  const pendingOnDevice = deviceManifest.filter(it => !downloadedIds.includes(it.video_id));
+
+  const syncToThisDevice = async () => {
+    if (!selectedProfileId || !syncProfileToDevice) return;
+    setSyncProgress({ done: 0, total: deviceManifest.length });
+    await syncProfileToDevice(selectedProfileId, p => setSyncProgress(p));
+    setSyncProgress(null);
+    loadDeviceManifest(selectedProfileId);
+  };
+
+  const mb = (b) => `${(b / 1e6).toFixed(0)} MB`;
+
+  if (!selectedProfileId) {
+    return <div className="p-6 text-yt-muted text-sm">Loading profiles...</div>;
+  }
+
+  return (
+    <div className="p-6 space-y-4">
+      <h2 className="text-xl font-semibold text-yt-text mb-4">Downloads</h2>
+      <div className="flex flex-wrap gap-3 items-end">
+        <select
+          value={selectedProfileId}
+          onChange={e => setSelectedProfileId(Number(e.target.value))}
+          className="bg-yt-card border border-yt-border rounded-lg px-3 py-2 text-yt-text text-sm"
+        >
+          {profiles.map(p => (
+            <option key={p.id} value={p.id}>{p.name}</option>
+          ))}
+        </select>
+        <label className="text-sm text-yt-muted">
+          Target minutes
+          <input
+            type="number"
+            value={target}
+            onChange={e => setTarget(e.target.value)}
+            className="block mt-1 w-24 bg-yt-card border border-yt-border rounded-lg px-2 py-1.5 text-yt-text text-sm"
+          />
+        </label>
+        <label className="text-sm text-yt-muted">
+          Quality
+          <select
+            value={quality}
+            onChange={e => setQuality(e.target.value)}
+            className="block mt-1 bg-yt-card border border-yt-border rounded-lg px-2 py-1.5 text-yt-text text-sm"
+          >
+            <option value="360p">360p (~4 MB/min)</option>
+            <option value="480p">480p (~8 MB/min)</option>
+            <option value="720p">720p (~15+ MB/min)</option>
+          </select>
+        </label>
+        <label className="text-sm text-yt-muted flex-1 min-w-[220px]">
+          Topic tags (comma-separated)
+          <input
+            value={topics}
+            onChange={e => setTopics(e.target.value)}
+            className="block mt-1 w-full bg-yt-card border border-yt-border rounded-lg px-2 py-1.5 text-yt-text text-sm"
+          />
+        </label>
+        <button
+          onClick={build}
+          disabled={status?.building}
+          className="bg-yt-red text-white px-4 py-2 rounded-lg text-sm disabled:opacity-50"
+        >
+          {status?.building ? 'Building…' : 'Build downloads'}
+        </button>
+        <button
+          onClick={clear}
+          className="bg-yt-card border border-yt-border text-yt-text px-4 py-2 rounded-lg text-sm"
+        >
+          Clear
+        </button>
+      </div>
+
+      {status && (
+        <div className="text-sm text-yt-muted">
+          {status.downloaded}/{status.total} downloaded to server
+          {status.failed ? ` · ${status.failed} failed` : ''} · {mb(status.totalBytes || 0)}
+        </div>
+      )}
+
+      {/* ── Download onto THIS device (do this from the child's iPad) ── */}
+      <div className="bg-yt-card border border-yt-border rounded-lg p-3 flex flex-wrap items-center gap-3">
+        <div className="flex-1 min-w-[200px]">
+          <p className="text-yt-text text-sm font-medium">On this device</p>
+          <p className="text-yt-muted text-xs mt-0.5">
+            {deviceManifest.length - pendingOnDevice.length}/{deviceManifest.length} saved here
+            {storage?.usage ? ` · ${mb(storage.usage)} used` : ''}
+            {' · '}open this on the child’s iPad to save them there
+          </p>
+        </div>
+        {syncProgress
+          ? <span className="text-yt-text text-sm">Saving… {syncProgress.done}/{syncProgress.total}</span>
+          : <button
+              onClick={syncToThisDevice}
+              disabled={pendingOnDevice.length === 0}
+              className="bg-yt-red text-white px-4 py-2 rounded-lg text-sm disabled:opacity-40"
+            >
+              {pendingOnDevice.length === 0 ? 'All saved here' : `Download to this iPad (${pendingOnDevice.length})`}
+            </button>}
+      </div>
+
+      <div className="space-y-1">
+        {(status?.items || []).map(it => (
+          <div key={it.video_id} className="flex gap-3 items-center text-sm border-b border-yt-border py-1.5">
+            <span className="w-6 text-right flex-shrink-0">
+              {it.status === 'downloaded' ? '✓' : it.status === 'failed' ? '✗' : it.status === 'downloading' ? '…' : '·'}
+            </span>
+            <span className="flex-1 truncate text-yt-text">{it.title}</span>
+            <span className="text-yt-muted flex-shrink-0">{it.reason}</span>
+          </div>
+        ))}
+      </div>
+
+      {/* ── Flagged for download (extras saved from the app) ── */}
+      <div className="pt-4 mt-2 border-t border-yt-border">
+        <div className="flex items-center justify-between mb-2">
+          <h3 className="text-yt-text font-medium">Flagged for download</h3>
+          <button
+            onClick={downloadFlagged}
+            disabled={status?.building || flags.length === 0}
+            className="bg-yt-red text-white px-3 py-1.5 rounded-lg text-sm disabled:opacity-40"
+          >
+            Download flagged ({flags.filter(f => f.stash_status !== 'downloaded').length})
+          </button>
+        </div>
+        {flags.length === 0
+          ? <p className="text-yt-muted text-sm">Nothing flagged. Tap “Save for download” on a video in the app to queue extras here.</p>
+          : (
+            <div className="space-y-1">
+              {flags.map(f => (
+                <div key={f.video_id} className="flex gap-3 items-center text-sm border-b border-yt-border py-1.5">
+                  <span className="w-16 text-right flex-shrink-0 text-yt-muted">
+                    {f.stash_status === 'downloaded' ? '✓ on device' : f.stash_status === 'failed' ? '✗ failed' : 'queued'}
+                  </span>
+                  <span className="flex-1 truncate text-yt-text">{f.title}</span>
+                  <button onClick={() => removeFlag(f.video_id)} className="text-yt-muted hover:text-yt-text flex-shrink-0 px-1">✕</button>
+                </div>
+              ))}
+            </div>
+          )}
+      </div>
+    </div>
+  );
+}
+
 export default function Admin() {
   const { authed, setAuthed, checking } = useAdminAuth();
   const navigate = useNavigate();
@@ -2096,7 +2731,8 @@ export default function Admin() {
     { path: '/admin/library', label: 'Library' },
     { path: '/admin/insights', label: 'Insights' },
     { path: '/admin/rules', label: 'Filter Rules' },
-    { path: '/admin/log', label: 'Filter Log' }
+    { path: '/admin/log', label: 'Filter Log' },
+    { path: '/admin/downloads', label: 'Downloads' }
   ];
 
   return (
@@ -2115,6 +2751,8 @@ export default function Admin() {
         ))}
       </div>
 
+      <SyncAlerts />
+
       {/* Admin sub-routes */}
       <Routes>
         <Route index element={<AdminDashboard />} />
@@ -2124,6 +2762,7 @@ export default function Admin() {
         <Route path="insights" element={<Insights />} />
         <Route path="rules" element={<FilterRules />} />
         <Route path="log" element={<FilterLog />} />
+        <Route path="downloads" element={<TripDownloads />} />
       </Routes>
     </div>
   );

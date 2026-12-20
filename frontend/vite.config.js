@@ -7,7 +7,7 @@ export default defineConfig({
     react(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['icon-180-v4.png', 'icon-192.png', 'icon-512.png', 'icon.svg', 'offline.html'],
+      includeAssets: ['icon-180-v5.png', 'icon-192.png', 'icon-512.png', 'icon.svg', 'offline.html'],
       manifest: {
         name: 'YouTube',
         short_name: 'YouTube',
@@ -43,7 +43,11 @@ export default defineConfig({
             handler: 'CacheFirst',
             options: {
               cacheName: 'youtube-thumbnails',
-              expiration: { maxEntries: 200, maxAgeSeconds: 60 * 60 * 24 * 7 }
+              // Thumbnails are cross-origin no-cors <img> loads → opaque (status 0)
+              // responses. Without status 0 here, Workbox silently never caches them,
+              // so they're blank offline. Allow opaque so downloaded videos keep thumbs.
+              cacheableResponse: { statuses: [0, 200] },
+              expiration: { maxEntries: 300, maxAgeSeconds: 60 * 60 * 24 * 30 }
             }
           },
           {
@@ -51,7 +55,21 @@ export default defineConfig({
             handler: 'CacheFirst',
             options: {
               cacheName: 'channel-avatars',
+              cacheableResponse: { statuses: [0, 200] },
               expiration: { maxEntries: 100, maxAgeSeconds: 60 * 60 * 24 * 30 }
+            }
+          },
+          {
+            // Downloaded videos are stored in Cache Storage (kt-offline-v1) under
+            // /offline-media/<id>.mp4. rangeRequests:true adds Workbox's
+            // RangeRequestsPlugin so iOS Safari's 206 byte-range media requests are
+            // served from cache — playing large videos via blob: URLs black-screens
+            // on iOS. The <video src> points here instead of a blob URL.
+            urlPattern: /\/offline-media\/.*\.mp4$/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'kt-offline-v1',
+              rangeRequests: true
             }
           }
         ]

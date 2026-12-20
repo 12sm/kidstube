@@ -8,7 +8,7 @@ const svgPath = resolve(__dirname, '../public/icon.svg');
 const svgContent = readFileSync(svgPath, 'utf8');
 
 const sizes = [
-  { name: 'icon-180-v4.png', size: 180 },
+  { name: 'icon-180-v5.png', size: 180 },
   { name: 'icon-192.png', size: 192 },
   { name: 'icon-512.png', size: 512 },
 ];

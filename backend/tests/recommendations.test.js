@@ -4,11 +4,22 @@ const { setupTestDb, seedProfile, seedVideo, seedTag, seedInterest, teardownTest
 let db;
 let getRecommendedVideos;
 
+const whitelistChannel = (profileId, channelId) =>
+  db.getDb().prepare(
+    'INSERT OR IGNORE INTO channels (channel_id, profile_id, channel_name, whitelisted) VALUES (?,?,?,1)'
+  ).run(channelId, profileId, channelId);
+
 beforeAll(() => {
   db = setupTestDb();
   getRecommendedVideos = require('../src/recommendations').getRecommendedVideos;
 
   seedProfile(db, { id: 1, name: 'Child1' });
+
+  // Whitelisted channels — getRecommendedVideos only recommends from channels
+  // whitelisted for the profile, so these must exist or every video is filtered out.
+  whitelistChannel(1, 'ch1');
+  whitelistChannel(1, 'ch2');
+  whitelistChannel(1, 'ch3');
 
   // Videos
   seedVideo(db, { video_id: 'v1', channel_id: 'ch1', title: 'Space documentary', duration_seconds: 600 });
@@ -45,6 +56,9 @@ test('excludes the current video', () => {
 
 test('falls back to recency when profile has no interests', () => {
   seedProfile(db, { id: 2, name: 'Child2' });
+  whitelistChannel(2, 'ch1');
+  whitelistChannel(2, 'ch2');
+  whitelistChannel(2, 'ch3');
   const results = getRecommendedVideos(db, 'v1', 2);
   expect(results.length).toBeGreaterThan(0);
   // Should not throw, should return videos in some order

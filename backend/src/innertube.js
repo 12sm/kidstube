@@ -7,7 +7,7 @@ let ytClient = null;
 
 async function getClient() {
   if (ytClient) return ytClient;
-  const { Innertube, UniversalCache } = await import('youtubei.js');
+  const { Innertube, UniversalCache } = await module.exports._loadYoutubei();
   ytClient = await Innertube.create({
     client_type: 'IOS',
     generate_session_locally: true,
@@ -27,6 +27,13 @@ async function getStreamInfo(videoId) {
   const yt = await getClient();
   console.log(`[innertube] Fetching stream info for ${videoId}`);
   const info = await yt.getBasicInfo(videoId, { client: 'IOS' });
+
+  // Live streams have no DASH/muxed formats worth trying; the caller switches
+  // to HLS (getLiveHlsUrl). Not cached here.
+  if (info.basic_info?.is_live) {
+    console.log(`[innertube] ${videoId} is live`);
+    return { formats: [], durationMs: 0, isLive: true };
+  }
 
   if (info.playability_status?.status !== 'OK') {
     throw new Error(info.playability_status?.reason || 'Video not playable');
@@ -90,4 +97,30 @@ function getCached(videoId) {
   return null;
 }
 
-module.exports = { getStreamInfo, getCached };
+// Separate client for live HLS: the IOS client returns no hls_manifest_url for
+// live videos, the ANDROID client does. Kept apart so normal videos are untouched.
+let androidClientPromise = null;
+
+function getAndroidClient() {
+  if (!androidClientPromise) {
+    androidClientPromise = module.exports._loadYoutubei()
+      .then(({ Innertube }) => Innertube.create({ generate_session_locally: true }))
+      .catch((err) => { androidClientPromise = null; throw err; });
+  }
+  return androidClientPromise;
+}
+
+async function getLiveHlsUrl(videoId) {
+  const yt = await getAndroidClient();
+  console.log(`[innertube] Fetching live HLS manifest for ${videoId}`);
+  const info = await yt.getBasicInfo(videoId, { client: 'ANDROID' });
+  const url = info.streaming_data?.hls_manifest_url;
+  if (!url) throw new Error('No HLS manifest available');
+  return url;
+}
+
+module.exports = {
+  getStreamInfo, getCached, getLiveHlsUrl,
+  // youtubei.js is ESM-only; tests swap this loader (Jest can't run import()).
+  _loadYoutubei: () => import('youtubei.js'),
+};

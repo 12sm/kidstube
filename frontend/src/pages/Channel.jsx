@@ -25,7 +25,7 @@ export default function Channel() {
     if (loading) return;
     setLoading(true);
     try {
-      const res = await fetch(`/api/channel/${channelId}?page=${pageNum}&limit=20`);
+      const res = await fetch(`/api/channel/${channelId}?page=${pageNum}&limit=20&profile_id=${profileId}`);
       const data = await res.json();
       if (pageNum === 0) {
         setVideos(data.videos || []);
@@ -33,14 +33,14 @@ export default function Channel() {
       } else {
         setVideos(prev => [...prev, ...(data.videos || [])]);
       }
-      setHasMore((data.videos || []).length === 20);
+      setHasMore(data.has_more ?? (data.videos || []).length === 20);
     } catch {
       setHasMore(false);
     } finally {
       setLoading(false);
       setInitialLoad(false);
     }
-  }, [channelId, loading]);
+  }, [channelId, loading, profileId]);
 
   useEffect(() => {
     if (channelId) loadVideos(0);

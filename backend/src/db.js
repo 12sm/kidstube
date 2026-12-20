@@ -174,6 +174,27 @@ function migrate() {
       created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
       UNIQUE(profile_id, type, value)
     );
+
+    CREATE TABLE IF NOT EXISTS offline_stash (
+      profile_id       INTEGER NOT NULL REFERENCES profiles(id),
+      video_id         TEXT NOT NULL,
+      reason           TEXT,
+      position         INTEGER NOT NULL DEFAULT 0,
+      duration_seconds INTEGER DEFAULT 0,
+      file_path        TEXT,
+      file_size        INTEGER,
+      status           TEXT NOT NULL DEFAULT 'pending',
+      created_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (profile_id, video_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_offline_stash_profile ON offline_stash(profile_id, position);
+
+    CREATE TABLE IF NOT EXISTS offline_flags (
+      profile_id INTEGER NOT NULL REFERENCES profiles(id),
+      video_id   TEXT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (profile_id, video_id)
+    );
   `);
 
   // Fix videos.channel_id FK — channel_id is no longer a unique key in channels after composite-key migration
@@ -264,6 +285,14 @@ function migrate() {
   if (!profileCols.includes('behavior_weight_ceiling')) {
     db.exec(`ALTER TABLE profiles ADD COLUMN behavior_weight_ceiling REAL NOT NULL DEFAULT 10.0`);
     console.log('Profiles table: added behavior_weight_ceiling column');
+  }
+
+  // Migrate: add kind to profiles. 'kid' (default) or 'adult'. Grown-up
+  // profiles exist only to feed their picked channels to Front Row; every kid
+  // path (getProfiles, the nightly, the review gate) sees kids only.
+  if (!profileCols.includes('kind')) {
+    db.exec(`ALTER TABLE profiles ADD COLUMN kind TEXT NOT NULL DEFAULT 'kid'`);
+    console.log('Profiles table: added kind column');
   }
 
   // Migrate: interest_tag_settings table
@@ -382,18 +411,192 @@ function migrate() {
     console.log('Search queries table: added raw_speech column');
   }
 
+  // Migrate: add interest_scored_on to watch_history. Guards applyCompletionToInterests
+  // against re-scoring the same video on every 15s progress heartbeat, while still
+  // letting a genuine re-watch on a later day count. Holds the date the video last
+  // fed the profile's interest weights.
+  const hasScoredOn = db.prepare("SELECT 1 FROM pragma_table_info('watch_history') WHERE name='interest_scored_on'").get();
+  if (!hasScoredOn) {
+    db.exec('ALTER TABLE watch_history ADD COLUMN interest_scored_on TEXT');
+    // Existing rows were already scored (repeatedly, which is the bug this fixes).
+    // Date them to the day they were watched so they don't all re-score today.
+    db.exec('UPDATE watch_history SET interest_scored_on = DATE(watched_at)');
+    console.log('Watch history table: added interest_scored_on column');
+  }
+
+  // Migrate: drop the earlier boolean form of the same guard, superseded by the
+  // per-day column above.
+  const hasInterestScored = db.prepare("SELECT 1 FROM pragma_table_info('watch_history') WHERE name='interest_scored'").get();
+  if (hasInterestScored) {
+    db.exec('ALTER TABLE watch_history DROP COLUMN interest_scored');
+    console.log('Watch history table: dropped interest_scored column');
+  }
+
+  // Migrate: parent-authored safety notes per child. Kept in their own column so
+  // the weekly consolidation rewrite (which only ever writes `markdown`) can never
+  // remove or overwrite them. Every LLM review prompt includes them as hard rules.
+  // Seeded once, when the column is first added; later parent edits are never
+  // touched by a migration.
+  const hasSafetyNotes = db.prepare("SELECT 1 FROM pragma_table_info('child_profiles') WHERE name='safety_notes'").get();
+  if (!hasSafetyNotes) {
+    db.exec("ALTER TABLE child_profiles ADD COLUMN safety_notes TEXT NOT NULL DEFAULT ''");
+    db.exec('ALTER TABLE child_profiles ADD COLUMN safety_notes_updated_at DATETIME');
+    const seeded = seedDefaultSafetyNotes();
+    console.log(`Child profiles table: added safety_notes column (seeded profiles: ${seeded.join(', ') || 'none'})`);
+  }
+
+  // Migrate: filter_rules.threshold, for 'transcript_count' rules (block when
+  // the transcript says the word this many times or more).
+  const hasThreshold = db.prepare("SELECT 1 FROM pragma_table_info('filter_rules') WHERE name='threshold'").get();
+  if (!hasThreshold) {
+    db.exec('ALTER TABLE filter_rules ADD COLUMN threshold INTEGER');
+    console.log('Filter rules table: added threshold column');
+  }
+
+  // Migrate: channel variety limit (see channelCooldown.js). Per-kid setting
+  // (max N videos from one channel in W hours, or off) and the log of counted
+  // watches (2+ minutes). No row = the defaults; grown-ups are exempt.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS channel_limit_settings (
+      profile_id   INTEGER PRIMARY KEY,
+      enabled      INTEGER NOT NULL DEFAULT 1,
+      max_videos   INTEGER NOT NULL DEFAULT 3,
+      window_hours REAL    NOT NULL DEFAULT 2,
+      updated_at   DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS channel_watch_log (
+      id         INTEGER PRIMARY KEY AUTOINCREMENT,
+      profile_id INTEGER NOT NULL,
+      video_id   TEXT    NOT NULL,
+      channel_id TEXT    NOT NULL,
+      counted_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_channel_watch_log_profile ON channel_watch_log(profile_id, counted_at);
+  `);
+  const hasChannelLimitSeed = db.prepare("SELECT 1 FROM migrations WHERE key = 'channel_limit_defaults_v1'").get();
+  if (!hasChannelLimitSeed) {
+    const seeded = db.prepare(
+      "INSERT OR IGNORE INTO channel_limit_settings (profile_id) SELECT id FROM profiles WHERE kind = 'kid'"
+    ).run().changes;
+    db.prepare("INSERT INTO migrations (key) VALUES ('channel_limit_defaults_v1')").run();
+    console.log(`Channel limits: seeded defaults for ${seeded} kid profile(s)`);
+  }
+
+  // Migrate: per-channel overrides of the kid's channel limit (see
+  // channelCooldown.js). One row per (profile, channel): its own max_videos /
+  // window_hours for lock math, and feed_cap = how many videos from the
+  // restricted set the home feed / up next may show (NULL = no feed limit,
+  // 0 = remove from feed and suggestions entirely). Editable from Admin.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS channel_limit_overrides (
+      profile_id   INTEGER NOT NULL,
+      channel_id   TEXT    NOT NULL,
+      max_videos   INTEGER NOT NULL,
+      window_hours REAL    NOT NULL,
+      feed_cap     INTEGER,
+      updated_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (profile_id, channel_id)
+    );
+  `);
+  // One-time seed (Oct 2026): Emery (profile 6) was bingeing Stay Wild and
+  // similar channels. 1 counted watch per 1 hour, and at most 1 of these in the
+  // feed / up next. Runs once; afterwards the rows are edited in Admin, and a
+  // row removed there stays removed. Skipped where profile 6 is not a kid.
+  const hasEmerySeed = db.prepare("SELECT 1 FROM migrations WHERE key = 'channel_limit_overrides_emery_v1'").get();
+  if (!hasEmerySeed) {
+    const emery = db.prepare("SELECT 1 FROM profiles WHERE id = 6 AND kind = 'kid'").get();
+    let seeded = 0;
+    if (emery) {
+      const ins = db.prepare(
+        'INSERT OR IGNORE INTO channel_limit_overrides (profile_id, channel_id, max_videos, window_hours, feed_cap) VALUES (6, ?, 1, 1, 1)'
+      );
+      for (const id of [
+        'UClQ3NafOy_42dJ0toK3QUKw', // Stay Wild
+        'UC8tCJ55XS8ClDQmfDZogYPQ', // Stay Wild Top Videos
+        'UCGgK-ff3W-B8IbQ0KyHSpLA', // Stay Wild Reacts
+        'UCwVg9btOceLQuNCdoQk9CXg', // Ben Azelart
+      ]) seeded += ins.run(id).changes;
+    }
+    db.prepare("INSERT INTO migrations (key) VALUES ('channel_limit_overrides_emery_v1')").run();
+    console.log(`Channel limit overrides: seeded ${seeded} row(s) for profile 6`);
+  }
+
+  // Sync health per profile (see syncStatus.js): is the Google token still
+  // good, and is the saved YouTube login still reading watch history?
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS sync_status (
+      profile_id          INTEGER PRIMARY KEY,
+      google_state        TEXT,
+      google_error        TEXT,
+      google_checked_at   TEXT,
+      google_ok_at        TEXT,
+      history_state       TEXT,
+      history_error       TEXT,
+      history_checked_at  TEXT,
+      history_ok_at       TEXT
+    );
+  `);
+
+  // Grown-up feed: is this channel a music channel? (adultFeed.musicFlags,
+  // re-checked weekly). checked_at is epoch ms.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS channel_music (
+      channel_id  TEXT PRIMARY KEY,
+      music       INTEGER NOT NULL,
+      source      TEXT,
+      checked_at  INTEGER NOT NULL
+    );
+  `);
+
+  // Taper plans: ease a child off a set of channels over a few weeks (taper.js).
+  require('./taper').migrate(db);
+  // Nightly upkeep: when each video was last checked against YouTube (kidUpkeep.js).
+  require('./kidUpkeep').migrate(db);
+
   console.log('Database migrated successfully');
 }
 
 // --- Profile queries ---
-function createProfile(name) {
+const PROFILE_KINDS = ['kid', 'adult'];
+
+function createProfile(name, kind = 'kid') {
+  if (!PROFILE_KINDS.includes(kind)) throw new Error(`Unknown profile kind: ${kind}`);
   return getDb().prepare(
-    'INSERT INTO profiles (name) VALUES (?) RETURNING *'
-  ).get(name);
+    'INSERT INTO profiles (name, kind) VALUES (?, ?) RETURNING *'
+  ).get(name, kind);
 }
 
+// Kid profiles only. Every kid job and the public profile list go through
+// this, so grown-up profiles stay invisible to them.
 function getProfiles() {
+  return getDb().prepare("SELECT * FROM profiles WHERE kind = 'kid' ORDER BY id").all();
+}
+
+function getAdultProfiles() {
+  return getDb().prepare("SELECT * FROM profiles WHERE kind = 'adult' ORDER BY id").all();
+}
+
+// Kids and grown-ups (admin Profiles/Channels pages).
+function getAllProfiles() {
   return getDb().prepare('SELECT * FROM profiles ORDER BY id').all();
+}
+
+function isAdultProfile(id) {
+  const row = getDb().prepare('SELECT kind FROM profiles WHERE id = ?').get(id);
+  return !!row && row.kind === 'adult';
+}
+
+function getChannelMusic(channelIds) {
+  if (!channelIds || channelIds.length === 0) return [];
+  const ph = channelIds.map(() => '?').join(',');
+  return getDb().prepare(`SELECT channel_id, music, source, checked_at FROM channel_music WHERE channel_id IN (${ph})`).all(...channelIds);
+}
+
+function setChannelMusic(channelId, music, source, checkedAt = Date.now()) {
+  getDb().prepare(`
+    INSERT INTO channel_music (channel_id, music, source, checked_at) VALUES (?, ?, ?, ?)
+    ON CONFLICT(channel_id) DO UPDATE SET music = excluded.music, source = excluded.source, checked_at = excluded.checked_at
+  `).run(channelId, music ? 1 : 0, source || null, checkedAt);
 }
 
 function getProfile(id) {
@@ -589,26 +792,42 @@ function getEnrichmentCandidates(profileId, limit = 40, excludeIds = []) {
   const exPh = excludeIds.length ? excludeIds.map(() => '?').join(',') : null;
   const tagPh = GAMING_TAGS.map(() => '?').join(',');
   const enrPh = enrichChannelIds.length ? enrichChannelIds.map(() => '?').join(',') : null;
+  // ch_rank round-robins the candidates by channel (1st video of each channel,
+  // then 2nd of each, ...) so a single prolific channel — e.g. one enrichment
+  // channel with dozens of recent uploads — can't monopolize the top of the pool
+  // and get knocked out by the composer's per-channel cap, starving enrichment.
+  // Within each round we still surface growth (enrichment source/channel) ahead
+  // of plain alternatives, then prefer recent, then random.
   return getDb().prepare(`
-    SELECT v.*, c.thumbnail_url AS channel_thumbnail_img
-    FROM videos v
-    LEFT JOIN (SELECT channel_id, thumbnail_url FROM channels GROUP BY channel_id) c
-      ON v.channel_id = c.channel_id
-    WHERE v.status = 'approved'
-      AND (${chPh ? `v.channel_id IN (${chPh}) OR ` : ''}v.discovery_source = 'enrichment')
-      AND v.channel_id NOT IN (
-        SELECT channel_id FROM channels WHERE profile_id = ? AND whitelisted = 0
-      )
-      AND v.video_id NOT IN (
-        SELECT value FROM filter_rules WHERE rule_type = 'video_block' AND (profile_id = ? OR profile_id IS NULL)
-      )
-      AND v.video_id NOT IN (
-        SELECT video_id FROM video_tags WHERE tag IN (${tagPh})
-      )
-      ${exPh ? `AND v.video_id NOT IN (${exPh})` : ''}
+    WITH candidates AS (
+      SELECT v.*, c.thumbnail_url AS channel_thumbnail_img,
+        ROW_NUMBER() OVER (
+          PARTITION BY v.channel_id
+          ORDER BY
+            CASE WHEN v.processed_at > datetime('now', '-60 days') THEN 0 ELSE 1 END,
+            ABS(RANDOM())
+        ) AS ch_rank
+      FROM videos v
+      LEFT JOIN (SELECT channel_id, thumbnail_url FROM channels GROUP BY channel_id) c
+        ON v.channel_id = c.channel_id
+      WHERE v.status = 'approved'
+        AND (${chPh ? `v.channel_id IN (${chPh}) OR ` : ''}v.discovery_source = 'enrichment')
+        AND v.channel_id NOT IN (
+          SELECT channel_id FROM channels WHERE profile_id = ? AND whitelisted = 0
+        )
+        AND v.video_id NOT IN (
+          SELECT value FROM filter_rules WHERE rule_type = 'video_block' AND (profile_id = ? OR profile_id IS NULL)
+        )
+        AND v.video_id NOT IN (
+          SELECT video_id FROM video_tags WHERE tag IN (${tagPh})
+        )
+        ${exPh ? `AND v.video_id NOT IN (${exPh})` : ''}
+    )
+    SELECT * FROM candidates
     ORDER BY
-      CASE WHEN v.discovery_source = 'enrichment'${enrPh ? ` OR v.channel_id IN (${enrPh})` : ''} THEN 0 ELSE 1 END,
-      CASE WHEN v.processed_at > datetime('now', '-60 days') THEN 0 ELSE 1 END,
+      ch_rank,
+      CASE WHEN discovery_source = 'enrichment'${enrPh ? ` OR channel_id IN (${enrPh})` : ''} THEN 0 ELSE 1 END,
+      CASE WHEN processed_at > datetime('now', '-60 days') THEN 0 ELSE 1 END,
       ABS(RANDOM())
     LIMIT ?
   `).all(...channelIds, profileId, profileId, ...GAMING_TAGS, ...excludeIds, ...enrichChannelIds, limit);
@@ -710,6 +929,8 @@ function getVideoLibrary({ status = 'all', page = 0, limit = 25, search = '', pr
       conditions.push("(v.rejection_reason = 'YouTube Live' OR v.rejection_reason LIKE 'Keyword: \"LIVE\"%')");
     } else if (rejectionFilter === 'keyword') {
       conditions.push("v.rejection_reason LIKE 'Keyword:%' AND v.rejection_reason NOT LIKE 'Keyword: \"LIVE\"%'");
+    } else if (rejectionFilter === 'transcript') {
+      conditions.push("v.rejection_reason LIKE 'Said \"%'");
     } else if (rejectionFilter === 'llm') {
       conditions.push("v.rejection_reason LIKE 'LLM:%'");
     } else if (rejectionFilter === 'manual') {
@@ -797,6 +1018,117 @@ function getWatchHistoryMap(profileId, videoIds) {
   return map;
 }
 
+// --- Offline stash queries ---
+function replaceOfflineStash(profileId, items) {
+  const d = getDb();
+  const tx = d.transaction((pid, list) => {
+    d.prepare('DELETE FROM offline_stash WHERE profile_id = ?').run(pid);
+    const ins = d.prepare(`
+      INSERT INTO offline_stash (profile_id, video_id, reason, position, duration_seconds, status)
+      VALUES (?, ?, ?, ?, ?, 'pending')
+    `);
+    list.forEach(it => ins.run(pid, it.video_id, it.reason || null, it.position ?? 0, it.duration_seconds || 0));
+  });
+  tx(profileId, items);
+}
+
+function getOfflineStash(profileId) {
+  return getDb().prepare(`
+    SELECT os.video_id, os.reason, os.position, os.duration_seconds,
+           os.file_size, os.status,
+           v.title, v.channel_name, v.thumbnail_url, v.status AS video_status
+    FROM offline_stash os
+    JOIN videos v ON v.video_id = os.video_id
+    WHERE os.profile_id = ?
+    ORDER BY os.position ASC
+  `).all(profileId);
+}
+
+// Serving-layer safety check: a video's inclusion in the stash only reflects
+// approval at build time. If a video is later re-reviewed to 'rejected', the
+// manifest/media routes must stop honoring the stale downloaded copy.
+function isVideoOfflineApproved(videoId) {
+  return !!getDb().prepare(`
+    SELECT 1 FROM offline_stash os
+    JOIN videos v ON v.video_id = os.video_id
+    WHERE os.video_id = ? AND os.status = 'downloaded' AND v.status = 'approved'
+    LIMIT 1
+  `).get(videoId);
+}
+
+function getOfflineStashVideoIds(profileId) {
+  return getDb().prepare(
+    'SELECT video_id FROM offline_stash WHERE profile_id = ? ORDER BY position ASC'
+  ).all(profileId).map(r => r.video_id);
+}
+
+function updateOfflineStashItem(profileId, videoId, { status, file_path = null, file_size = null }) {
+  getDb().prepare(`
+    UPDATE offline_stash
+    SET status = COALESCE(?, status),
+        file_path = COALESCE(?, file_path),
+        file_size = COALESCE(?, file_size)
+    WHERE profile_id = ? AND video_id = ?
+  `).run(status ?? null, file_path, file_size, profileId, videoId);
+}
+
+function clearOfflineStash(profileId) {
+  const d = getDb();
+  const paths = d.prepare(
+    'SELECT file_path FROM offline_stash WHERE profile_id = ? AND file_path IS NOT NULL'
+  ).all(profileId).map(r => r.file_path);
+  d.prepare('DELETE FROM offline_stash WHERE profile_id = ?').run(profileId);
+  return paths;
+}
+
+// --- Offline flags (parent/kid "save for download" queue; survives stash rebuilds) ---
+function addOfflineFlag(profileId, videoId) {
+  getDb().prepare(
+    'INSERT OR IGNORE INTO offline_flags (profile_id, video_id) VALUES (?, ?)'
+  ).run(profileId, videoId);
+}
+
+function removeOfflineFlag(profileId, videoId) {
+  getDb().prepare(
+    'DELETE FROM offline_flags WHERE profile_id = ? AND video_id = ?'
+  ).run(profileId, videoId);
+}
+
+function getOfflineFlagVideoIds(profileId) {
+  return getDb().prepare(
+    'SELECT video_id FROM offline_flags WHERE profile_id = ? ORDER BY created_at ASC'
+  ).all(profileId).map(r => r.video_id);
+}
+
+// Detailed list for the admin panel: each flagged video joined to its metadata,
+// with the current stash status (so the UI can show "downloaded" vs "pending").
+function getOfflineFlags(profileId) {
+  return getDb().prepare(`
+    SELECT f.video_id, f.created_at,
+           v.title, v.channel_name, v.thumbnail_url, v.duration_seconds,
+           v.status AS video_status,
+           os.status AS stash_status
+    FROM offline_flags f
+    JOIN videos v ON v.video_id = f.video_id
+    LEFT JOIN offline_stash os ON os.profile_id = f.profile_id AND os.video_id = f.video_id
+    WHERE f.profile_id = ?
+    ORDER BY f.created_at ASC
+  `).all(profileId);
+}
+
+// Append one video to the stash without wiping it (used to add flagged "extras").
+// Position goes at the end; a video already in the stash is left untouched.
+function appendOfflineStashItem(profileId, { video_id, reason = 'flagged', duration_seconds = 0 }) {
+  const d = getDb();
+  const nextPos = d.prepare(
+    'SELECT COALESCE(MAX(position), -1) + 1 AS pos FROM offline_stash WHERE profile_id = ?'
+  ).get(profileId).pos;
+  d.prepare(`
+    INSERT OR IGNORE INTO offline_stash (profile_id, video_id, reason, position, duration_seconds, status)
+    VALUES (?, ?, ?, ?, ?, 'pending')
+  `).run(profileId, video_id, reason, nextPos, duration_seconds || 0);
+}
+
 // --- Filter rule queries ---
 function getFilterRules(profileId = null) {
   if (profileId !== null) {
@@ -808,9 +1140,12 @@ function getFilterRules(profileId = null) {
 }
 
 function addFilterRule(rule) {
+  const threshold = rule.rule_type === 'transcript_count'
+    ? (parseInt(rule.threshold, 10) > 0 ? parseInt(rule.threshold, 10) : 3)
+    : null;
   return getDb().prepare(
-    'INSERT INTO filter_rules (profile_id, rule_type, value, scope) VALUES (?, ?, ?, ?) RETURNING *'
-  ).get(rule.profile_id || null, rule.rule_type, rule.value, rule.scope || 'all');
+    'INSERT INTO filter_rules (profile_id, rule_type, value, scope, threshold) VALUES (?, ?, ?, ?, ?) RETURNING *'
+  ).get(rule.profile_id || null, rule.rule_type, rule.value, rule.scope || 'all', threshold);
 }
 
 function deleteFilterRule(id) {
@@ -1048,6 +1383,44 @@ function saveChildProfile(profileId, markdown, updatedBy = 'parent') {
   `).run(profileId, markdown, updatedBy);
 }
 
+// Parent-authored safety rules, seeded for the two children (Weston = 5, Emery = 6).
+const DEFAULT_SAFETY_NOTES = {
+  5: 'No horror or jump scares. No graphic violence or weapons focus. No mean or demeaning language. No dangerous challenges.',
+  6: "No scary, horror, creepy or jump-scare content. No violence, kidnapping, weapons or peril played for thrills. No mean or demeaning language or pranks. No clickbait or 'challenge' videos built on danger.",
+};
+
+function getSafetyNotes(profileId) {
+  const row = getDb().prepare('SELECT safety_notes FROM child_profiles WHERE profile_id = ?').get(profileId);
+  return row && row.safety_notes ? row.safety_notes.trim() : '';
+}
+
+// Only the parent edits these (admin route / seed). saveChildProfile never touches them.
+function saveSafetyNotes(profileId, notes) {
+  getDb().prepare(`
+    INSERT INTO child_profiles (profile_id, markdown, safety_notes, safety_notes_updated_at)
+    VALUES (?, '', ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(profile_id) DO UPDATE SET
+      safety_notes            = excluded.safety_notes,
+      safety_notes_updated_at = CURRENT_TIMESTAMP
+  `).run(profileId, String(notes || '').trim());
+}
+
+/**
+ * Fill in the default safety notes for profiles that exist and have none.
+ * Never overwrites notes a parent has written. Returns the seeded profile ids.
+ */
+function seedDefaultSafetyNotes() {
+  const seeded = [];
+  for (const [id, notes] of Object.entries(DEFAULT_SAFETY_NOTES)) {
+    const pid = Number(id);
+    if (!getDb().prepare('SELECT 1 FROM profiles WHERE id = ?').get(pid)) continue;
+    if (getSafetyNotes(pid)) continue;
+    saveSafetyNotes(pid, notes);
+    seeded.push(pid);
+  }
+  return seeded;
+}
+
 function getTagStatsByDay(profileId, dateStr) {
   return getDb().prepare(`
     SELECT vt.tag,
@@ -1084,21 +1457,38 @@ function applyReactionToInterests(profileId, videoId, reaction) {
   );
 }
 
+function completionDelta(durationSeconds) {
+  if      (durationSeconds > 300) return 1.0;  // > 5 min: strong signal
+  else if (durationSeconds > 120) return 0.5;  // 2–5 min: medium signal
+  else                            return 0.3;  // < 2 min: weak signal
+}
+
 function applyCompletionToInterests(profileId, videoId, progressSeconds, durationSeconds) {
-  if (!durationSeconds || durationSeconds <= 0) return;
+  if (!durationSeconds || durationSeconds <= 0) return false;
 
   const ratio = progressSeconds / durationSeconds;
-  if (ratio < 0.8) return; // Only signal on 80%+ completion
+  if (ratio < 0.8) return false; // Only signal on 80%+ completion
 
-  let delta;
-  if      (durationSeconds > 300) delta = 1.0;  // > 5 min: strong signal
-  else if (durationSeconds > 120) delta = 0.5;  // 2–5 min: medium signal
-  else                            delta = 0.3;  // < 2 min: weak signal
+  // Score each video at most once per profile per day. The progress endpoint
+  // fires every 15s for as long as the player is open — including after the
+  // video has ended — so without this claim a video left sitting on screen adds
+  // a full delta to every one of its tags on every tick, and that topic runs
+  // away with the whole feed. A re-watch on a later day is a real signal and
+  // does count again.
+  const today = new Date().toISOString().slice(0, 10);
+  const claimed = getDb().prepare(`
+    UPDATE watch_history SET interest_scored_on = ?
+    WHERE profile_id = ? AND video_id = ?
+      AND (interest_scored_on IS NULL OR interest_scored_on != ?)
+  `).run(today, profileId, videoId, today);
+  if (claimed.changes === 0) return false;
 
+  const delta = completionDelta(durationSeconds);
   const tags = getVideoTags(videoId);
   for (const tag of tags) {
     upsertProfileInterest(profileId, tag, delta, 'behavior');
   }
+  return true;
 }
 
 // --- Channel recommendations ---
@@ -1592,6 +1982,25 @@ function getFeedPreview(profileId, overrides = {}, ceilingOverride = null) {
 
 // --- Adaptive feed enrichment helpers ---
 
+// video_id -> its known canonical tags. Feeds the composer's topic cap, so it
+// only counts tags in the canonical map — freeform LLM tags are too noisy to
+// budget a page against.
+function getVideoTopics(videoIds) {
+  const map = new Map();
+  if (!videoIds || videoIds.length === 0) return map;
+  const vidPh = videoIds.map(() => '?').join(',');
+  const rows = getDb().prepare(`
+    SELECT vt.video_id, vt.tag FROM video_tags vt
+    JOIN tag_category_map tcm ON tcm.tag = vt.tag
+    WHERE vt.video_id IN (${vidPh})
+  `).all(...videoIds);
+  for (const r of rows) {
+    if (!map.has(r.video_id)) map.set(r.video_id, []);
+    map.get(r.video_id).push(r.tag);
+  }
+  return map;
+}
+
 function getGamingVideoIds(videoIds) {
   if (!videoIds || videoIds.length === 0) return [];
   const vidPh = videoIds.map(() => '?').join(',');
@@ -1620,6 +2029,12 @@ module.exports = {
   getDb,
   migrate,
   createProfile,
+  getAdultProfiles,
+  getAllProfiles,
+  isAdultProfile,
+  PROFILE_KINDS,
+  getChannelMusic,
+  setChannelMusic,
   getProfiles,
   getProfile,
   updateProfileTokens,
@@ -1645,6 +2060,16 @@ module.exports = {
   blockVideo,
   removeFromHistory,
   getWatchHistoryMap,
+  replaceOfflineStash,
+  getOfflineStash,
+  getOfflineStashVideoIds,
+  updateOfflineStashItem,
+  clearOfflineStash,
+  addOfflineFlag,
+  removeOfflineFlag,
+  getOfflineFlagVideoIds,
+  getOfflineFlags,
+  appendOfflineStashItem,
   getFilterRules,
   addFilterRule,
   deleteFilterRule,
@@ -1664,9 +2089,14 @@ module.exports = {
   markInsightsConsolidated,
   getChildProfile,
   saveChildProfile,
+  getSafetyNotes,
+  saveSafetyNotes,
+  seedDefaultSafetyNotes,
+  DEFAULT_SAFETY_NOTES,
   getTagStatsByDay,
   applyReactionToInterests,
   applyCompletionToInterests,
+  completionDelta,
   getProfileBehaviorCeiling,
   setProfileBehaviorCeiling,
   getTagSettings,
@@ -1694,6 +2124,8 @@ module.exports = {
   getEnrichmentCandidates,
   getEnrichmentChannelIds,
   getGamingVideoIds,
+  getVideoTopics,
   getRecentWatchedVideoIds,
   countTaggedVideos,
+  isVideoOfflineApproved,
 };

@@ -8,7 +8,7 @@ services:
     env_file:
       - .env
     ports:
-      - "3001:3001"
+      - "127.0.0.1:3001:3001"
     volumes:
       - ./data:/app/data
       - ./downloads:/app/downloads
@@ -29,6 +29,7 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:3000:80"
+      - "3030:80"   # home network (kids Mac)
     depends_on:
       backend:
         condition: service_healthy
@@ -43,11 +44,11 @@ services:
 
   # Invidious — YouTube stream resolver for Roku playback
   invidious:
-    image: quay.io/invidious/invidious:latest
+    image: quay.io/invidious/invidious@sha256:6f5c81c1e29dd2bf55fc5745c5d034a71389b953c64a917181b1fd7bc4bfc938
     container_name: kidstube-invidious
     restart: unless-stopped
     ports:
-      - "3080:3000"
+      - "127.0.0.1:3080:3000"
     environment:
       INVIDIOUS_CONFIG: |
         db:
@@ -82,7 +83,7 @@ services:
         max-file: "4"
 
   companion:
-    image: quay.io/invidious/invidious-companion:latest
+    image: quay.io/invidious/invidious-companion@sha256:298cad3da121cc6ee290f00e6cc02a64feb36085097a3bba03d88eaa31d4dafd
     container_name: kidstube-companion
     restart: unless-stopped
     environment:

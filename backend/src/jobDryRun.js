@@ -16,7 +16,7 @@ function dryRunNightly() {
     SELECT p.name as profileName, COUNT(c.id) as cnt
     FROM channels c
     JOIN profiles p ON p.id = c.profile_id
-    WHERE c.whitelisted = 1
+    WHERE c.whitelisted = 1 AND p.kind = 'kid'
     GROUP BY c.profile_id
   `).all();
 
@@ -47,6 +47,7 @@ function dryRunChannelAudit() {
     SELECT p.name as profileName, COUNT(c.id) as cnt
     FROM channels c
     JOIN profiles p ON p.id = c.profile_id
+    WHERE p.kind = 'kid'
     GROUP BY c.profile_id
   `).all();
 

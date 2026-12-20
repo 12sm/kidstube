@@ -204,7 +204,7 @@ export default function Library() {
           </svg>
         }
         label="Downloads"
-        onClick={() => {}}
+        onClick={() => navigate('/downloads')}
       />
 
       <BottomNav />

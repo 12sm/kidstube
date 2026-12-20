@@ -59,3 +59,52 @@ test('fills a full page when gaming is channel-capped but enrichment remains', (
   expect(out).toHaveLength(10); // not short — extra enrichment backfills past the ratio budget
   expect(out.filter(v => v.channel_id === 'SAME').length).toBeLessThanOrEqual(2);
 });
+
+// ── Topic cap ────────────────────────────────────────────────────────────────
+// Guards against a single non-gaming interest (e.g. a runaway "astronomy"
+// weight) taking every slot on the page.
+
+test('caps how much of a page one topic can hold', () => {
+  const others = ['animals', 'comedy', 'music', 'crafts', 'sports'];
+  const pool = [
+    ...Array.from({ length: 30 }, (_, i) => ({ video_id: 'e' + i, channel_id: 'ec' + i, topic: 'space' })),
+    ...Array.from({ length: 30 }, (_, i) => ({ video_id: 'x' + i, channel_id: 'xc' + i, topic: others[i % others.length] })),
+  ];
+  const out = composeFeed(pool, {
+    ratio: 1, limit: 20, isGaming: () => false, isGrowth: () => false,
+    growthMinPerPage: 0, topicsOf: v => [v.topic], topicCap: 0.35,
+  });
+  expect(out).toHaveLength(20);
+  expect(out.filter(v => v.topic === 'space').length).toBeLessThanOrEqual(7); // ceil(20 * 0.35)
+});
+
+test('topic cap counts every topic on a video', () => {
+  // Space videos carry three overlapping tags; any one of them binds the cap.
+  const others = ['animals', 'comedy', 'music', 'crafts', 'sports'];
+  const pool = [
+    ...Array.from({ length: 30 }, (_, i) => ({ video_id: 'e' + i, channel_id: 'ec' + i, topics: ['astronomy', 'science', 'educational'] })),
+    ...Array.from({ length: 30 }, (_, i) => ({ video_id: 'x' + i, channel_id: 'xc' + i, topics: [others[i % others.length]] })),
+  ];
+  const out = composeFeed(pool, {
+    ratio: 1, limit: 20, isGaming: () => false, isGrowth: () => false,
+    growthMinPerPage: 0, topicsOf: v => v.topics, topicCap: 0.35,
+  });
+  expect(out.filter(v => v.topics.includes('astronomy')).length).toBeLessThanOrEqual(7);
+});
+
+test('topic cap never shortens a page when nothing else is available', () => {
+  const pool = Array.from({ length: 30 }, (_, i) => ({ video_id: 'e' + i, channel_id: 'ec' + i, topic: 'space' }));
+  const out = composeFeed(pool, {
+    ratio: 1, limit: 20, isGaming: () => false, isGrowth: () => false,
+    growthMinPerPage: 0, perChannelCap: 2, topicsOf: v => [v.topic], topicCap: 0.35,
+  });
+  expect(out).toHaveLength(20); // backfill relaxes the topic cap rather than serving a short feed
+});
+
+test('no topicsOf means no topic cap (existing callers unaffected)', () => {
+  const pool = Array.from({ length: 30 }, (_, i) => ({ video_id: 'e' + i, channel_id: 'ec' + i }));
+  const out = composeFeed(pool, {
+    ratio: 1, limit: 20, isGaming: () => false, isGrowth: () => false, growthMinPerPage: 0,
+  });
+  expect(out).toHaveLength(20);
+});

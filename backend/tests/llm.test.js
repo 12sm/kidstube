@@ -35,3 +35,21 @@ describe('smartSampleTranscript', () => {
     expect(smartSampleTranscript(transcript, 400)).toBe('hello world');
   });
 });
+
+describe('anthropicClientOptions', () => {
+  const { anthropicClientOptions } = require('../src/llm');
+
+  test('the play gate (timeoutMs set) still retries network blips', () => {
+    const o = anthropicClientOptions({ timeoutMs: 8000 });
+    expect(o.maxRetries).toBe(2);
+    expect(o.timeout).toBe(8000);
+  });
+
+  test('defaults to 2 retries without a timeout', () => {
+    expect(anthropicClientOptions({}).maxRetries).toBe(2);
+  });
+
+  test('an explicit maxRetries wins', () => {
+    expect(anthropicClientOptions({ timeoutMs: 8000, maxRetries: 0 }).maxRetries).toBe(0);
+  });
+});

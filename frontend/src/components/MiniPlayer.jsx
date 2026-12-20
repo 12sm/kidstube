@@ -1,6 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useContext, useEffect, useRef, useState } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { usePlayerContext } from '../contexts/PlayerContext.jsx';
+import { useDownloads } from '../contexts/DownloadsContext.jsx';
+import { ProfileContext } from '../App.jsx';
+import { recordWatch } from '../lib/watchQueue.js';
+import { offlineMediaUrl } from '../lib/offlineStore.js';
 
 // Mini player sizing — larger on iPad to match native YouTube
 const IS_WIDE = window.innerWidth >= 768;
@@ -54,6 +58,10 @@ export default function MiniPlayer() {
     minimize, expand, close, openVideo,
     fullscreen, enterFullscreen, exitFullscreen
   } = usePlayerContext();
+  const { isDownloaded } = useDownloads() || { isDownloaded: () => false };
+  const offline = isDownloaded(videoId);
+  const { profileId } = useContext(ProfileContext) || {};
+  const videoElRef = useRef(null);
   const navigate  = useNavigate();
   const location  = useLocation();
 
@@ -101,6 +109,11 @@ export default function MiniPlayer() {
     controlsTimerRef.current = setTimeout(() => setShowControls(false), CONTROLS_HIDE_MS);
   };
 
+  // Downloaded videos play from a same-origin URL (/offline-media/<id>.mp4) that the
+  // service worker serves out of Cache Storage with byte-range (206) support — NOT a
+  // blob: URL, which iOS Safari black-screens on for large media.
+  const offlineSrc = offline && videoId ? offlineMediaUrl(videoId) : undefined;
+
   // Reset state when video changes, then register for infoDelivery
   useEffect(() => {
     setMuted(false);
@@ -123,6 +136,13 @@ export default function MiniPlayer() {
 
     return () => clearTimeout(listenTimer);
   }, [videoId]);
+
+  // Offline videos must start muted for iOS/iPadOS to allow unprompted autoplay.
+  // Isolated from the reset-on-videoId effect above so it never touches the
+  // online/iframe path's muted behavior.
+  useEffect(() => {
+    if (offline && videoId) setMuted(true);
+  }, [offline, videoId]);
 
   // Keep controls pinned open while drawer is visible; resume auto-hide when it closes
   useEffect(() => {
@@ -260,6 +280,58 @@ export default function MiniPlayer() {
     return () => window.removeEventListener('message', onMessage);
   }, [minimized, nextVideo, location.pathname]);
 
+  // Native <video> events — mirrors the YouTube postMessage handler above,
+  // but drives the same state setters from the offline <video> element.
+  //
+  // It also owns watch-progress recording for offline playback: the YouTube
+  // iframe's postMessage handler (above) is what normally reports progress to
+  // /api/watch-history, but it never fires for this native <video> element, so
+  // downloaded videos would otherwise post nothing and Watch.jsx's own recorder
+  // would zero out continue-watching. Throttle on timeupdate, and always flush
+  // on end/unmount so leaving mid-video still saves position.
+  const lastRecRef = useRef(0);
+  useEffect(() => {
+    if (!offline) return;
+    const el = videoElRef.current;
+    if (!el) return;
+    el.muted = muted; // React's `muted` prop isn't reliably applied to the DOM node before autoplay fires
+    lastRecRef.current = 0;
+    const onTime = () => {
+      setCurrentTime(Math.floor(el.currentTime));
+      if (profileId && videoId && el.currentTime - lastRecRef.current >= 15) {
+        lastRecRef.current = el.currentTime;
+        recordWatch(profileId, videoId, el.currentTime, el.duration);
+      }
+    };
+    const onMeta = () => setDuration(Math.floor(el.duration || 0));
+    const onPlay = () => { setPlaying(true); playingRef.current = true; };
+    const onPause = () => { setPlaying(false); playingRef.current = false; };
+    const onEnded = () => {
+      if (profileId && videoId) recordWatch(profileId, videoId, el.currentTime, el.duration);
+      const onWatchPage = location.pathname.startsWith('/watch/');
+      if (!minimized && onWatchPage && nextVideo) { setCountdown(AUTOPLAY_SECS); setShowDrawer(false); }
+    };
+    el.addEventListener('timeupdate', onTime);
+    el.addEventListener('loadedmetadata', onMeta);
+    el.addEventListener('play', onPlay);
+    el.addEventListener('pause', onPause);
+    el.addEventListener('ended', onEnded);
+    return () => {
+      el.removeEventListener('timeupdate', onTime);
+      el.removeEventListener('loadedmetadata', onMeta);
+      el.removeEventListener('play', onPlay);
+      el.removeEventListener('pause', onPause);
+      el.removeEventListener('ended', onEnded);
+      // Only record on cleanup if the element actually has media loaded and
+      // playback progressed — otherwise (e.g. a video switch before metadata
+      // loads) el.currentTime is 0 and el.duration is NaN, producing a
+      // spurious {progress:0, duration:0} write.
+      if (profileId && videoId && el.readyState > 0 && el.currentTime > 0) {
+        recordWatch(profileId, videoId, el.currentTime, el.duration);
+      }
+    };
+  }, [offline, minimized, nextVideo, location.pathname, profileId, videoId]);
+
   useEffect(() => {
     clearTimeout(countdownRef.current);
     setCountdown(null);
@@ -280,6 +352,17 @@ export default function MiniPlayer() {
   const cancelCountdown = () => { clearTimeout(countdownRef.current); setCountdown(null); };
 
   const postCmd = (func, args = '') => {
+    if (offline) {
+      const el = videoElRef.current;
+      if (!el) return;
+      if (func === 'playVideo') el.play();
+      else if (func === 'pauseVideo') el.pause();
+      else if (func === 'mute') el.muted = true;
+      else if (func === 'unMute') el.muted = false;
+      else if (func === 'setVolume') { /* native volume is 0..1; ignore, iOS forces 1 */ }
+      else if (func === 'seekTo') el.currentTime = Array.isArray(args) ? args[0] : args;
+      return;
+    }
     iframeRef.current?.contentWindow?.postMessage(
       JSON.stringify({ event: 'command', func, args }),
       'https://www.youtube.com'
@@ -486,17 +569,32 @@ export default function MiniPlayer() {
   return (
     <div data-mini-player style={showFullViewport ? landscapeStyle : showFull ? fullStyle : miniStyle} className="bg-black">
 
-      <iframe
-        key={videoId}
-        ref={iframeRef}
-        src={src}
-        className="w-full h-full border-0"
-        allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
-        allowFullScreen
-        tabIndex={-1}
-        title="Video player"
-        style={minimized ? { pointerEvents: 'none' } : undefined}
-      />
+      {offline ? (
+        <video
+          key={videoId}
+          ref={videoElRef}
+          src={offlineSrc}
+          preload="auto"
+          className="w-full h-full border-0 bg-black"
+          autoPlay
+          muted={muted}
+          playsInline
+          controls={false}
+          style={minimized ? { pointerEvents: 'none' } : undefined}
+        />
+      ) : (
+        <iframe
+          key={videoId}
+          ref={iframeRef}
+          src={src}
+          className="w-full h-full border-0"
+          allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
+          allowFullScreen
+          tabIndex={-1}
+          title="Video player"
+          style={minimized ? { pointerEvents: 'none' } : undefined}
+        />
+      )}
 
       {/* ── Full-mode custom controls ── */}
       {showCustomControls && (

@@ -9,12 +9,13 @@ function stub(watched, gamingSet) {
   };
 }
 
-test('baseline ratio when signal is below threshold', () => {
-  // 10 watched, 5 gaming (0.5 < 0.60 threshold)
+test('baseline ratio when gaming stays below the monotony threshold', () => {
   const watched = Array.from({ length: 10 }, (_, i) => 'v' + i);
-  const gaming = new Set(watched.slice(0, 5));
+  // gaming fraction comfortably below MONOTONY_THRESHOLD, whatever it is tuned to
+  const belowCount = Math.max(1, Math.floor((C.MONOTONY_THRESHOLD - 0.05) * 10));
+  const gaming = new Set(watched.slice(0, belowCount));
   const r = getEnrichmentRatio(6, stub(watched, gaming));
-  expect(r.gamingFraction).toBeCloseTo(0.5);
+  expect(r.gamingFraction).toBeLessThan(C.MONOTONY_THRESHOLD);
   expect(r.ratio).toBeCloseTo(C.ENRICHMENT_BASELINE);
 });
 
@@ -26,11 +27,12 @@ test('escalates toward ENRICHMENT_MAX as gaming approaches 100%', () => {
   expect(r.ratio).toBeCloseTo(C.ENRICHMENT_MAX);
 });
 
-test('midpoint (0.80) is halfway up the ramp', () => {
+test('ratio interpolates linearly up the ramp above the threshold', () => {
   const watched = Array.from({ length: 10 }, (_, i) => 'v' + i);
-  const gaming = new Set(watched.slice(0, 8)); // 0.80 = midpoint of [0.60,1.0]
+  const gaming = new Set(watched.slice(0, 8)); // gamingFraction 0.80, above threshold
   const r = getEnrichmentRatio(6, stub(watched, gaming));
-  const expected = C.ENRICHMENT_BASELINE + 0.5 * (C.ENRICHMENT_MAX - C.ENRICHMENT_BASELINE);
+  const t = (0.8 - C.MONOTONY_THRESHOLD) / (1 - C.MONOTONY_THRESHOLD);
+  const expected = C.ENRICHMENT_BASELINE + t * (C.ENRICHMENT_MAX - C.ENRICHMENT_BASELINE);
   expect(r.ratio).toBeCloseTo(expected);
 });
 

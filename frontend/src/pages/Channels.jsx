@@ -70,7 +70,7 @@ export default function Channels() {
     setLoadingVideos(true);
     const url = activeChannel === 'all'
       ? `/api/feed/${profileId}?limit=30`
-      : `/api/channel/${activeChannel}?limit=30`;
+      : `/api/channel/${activeChannel}?limit=30&profile_id=${profileId}`;
     fetch(url)
       .then(r => r.json())
       .then(data => setVideos(data.videos || []))

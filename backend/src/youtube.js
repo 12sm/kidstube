@@ -34,6 +34,17 @@ async function getSubscriptions(profileId) {
   return channels;
 }
 
+// Nightly login check, cheap enough to run every night for every kid. Getting
+// the client refreshes the access token when needed (an expired or revoked
+// login fails there with invalid_grant); channels.list mine=true part=id is
+// 1 quota unit and is where a supervised kid's account gets 403 "Access forbidden".
+async function checkConnection(profileId) {
+  const oauth2Client = await auth.getAuthenticatedClient(profileId);
+  const youtube = google.youtube({ version: 'v3', auth: oauth2Client });
+  await youtube.channels.list({ part: 'id', mine: true, maxResults: 1 });
+  return true;
+}
+
 // Get video metadata for a list of video IDs (up to 50 at a time)
 async function getVideoMetadata(videoIds) {
   if (!videoIds || videoIds.length === 0) return [];
@@ -355,6 +366,7 @@ async function getRecentLikes(profileId, since) {
 
 module.exports = {
   getSubscriptions,
+  checkConnection,
   getRecentLikes,
   getVideoMetadata,
   getChannelRecentVideos,

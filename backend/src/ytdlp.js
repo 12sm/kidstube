@@ -110,7 +110,10 @@ async function fetchVideoData(videoId) {
 // Parse SRT subtitle file to plain text
 function parseSrt(srtContent) {
   if (!srtContent) return null;
-  // Remove sequence numbers, timestamps, and empty lines; keep only text
+  // Remove sequence numbers, timestamps, and empty lines; keep only text.
+  // YouTube auto-captions roll: each line shows up in ~3 consecutive cues, so a
+  // line identical to the one just kept is dropped (else every word counts 3x).
+  let last = null;
   return srtContent
     .split('\n')
     .filter(line => {
@@ -118,6 +121,8 @@ function parseSrt(srtContent) {
       if (!trimmed) return false;
       if (/^\d+$/.test(trimmed)) return false; // sequence number
       if (/^\d{2}:\d{2}:\d{2},\d{3} --> \d{2}:\d{2}:\d{2},\d{3}/.test(trimmed)) return false; // timestamp
+      if (trimmed === last) return false; // rolling-caption repeat
+      last = trimmed;
       return true;
     })
     .join(' ')
@@ -165,4 +170,35 @@ async function getStreamUrl(videoId) {
   throw new Error(`No playable stream found for ${videoId}`);
 }
 
-module.exports = { fetchVideoData, getStreamUrl, runYtDlp };
+const DEFAULT_FORMAT = '18/best[height<=480][ext=mp4]';
+
+function runYtDlpLong(args, cwd, timeoutMs = 300000) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn('yt-dlp', args, { cwd });
+    let stderr = '';
+    proc.stdout.on('data', () => {});
+    proc.stderr.on('data', d => { stderr += d.toString(); });
+    proc.on('close', code => code === 0 ? resolve() : reject(new Error(`yt-dlp exit ${code}: ${stderr.slice(0, 500)}`)));
+    proc.on('error', err => reject(new Error(`spawn yt-dlp: ${err.message}`)));
+    const t = setTimeout(() => { proc.kill(); reject(new Error('yt-dlp download timed out')); }, timeoutMs);
+    proc.on('close', () => clearTimeout(t));
+  });
+}
+
+async function downloadVideo(videoId, destDir, { format } = {}) {
+  fs.mkdirSync(destDir, { recursive: true });
+  const filePath = path.join(destDir, `${videoId}.mp4`);
+  const args = [
+    '-f', format || DEFAULT_FORMAT,
+    '--no-playlist', '--no-warnings',
+    '--merge-output-format', 'mp4',
+    '-o', filePath,
+    `https://www.youtube.com/watch?v=${videoId}`,
+  ];
+  await runYtDlpLong(args, destDir);
+  if (!fs.existsSync(filePath)) throw new Error(`download produced no file for ${videoId}`);
+  const { size } = fs.statSync(filePath);
+  return { filePath, fileSize: size };
+}
+
+module.exports = { fetchVideoData, getStreamUrl, runYtDlp, downloadVideo, parseSrt };
