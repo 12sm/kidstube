@@ -19,7 +19,7 @@
  * from YouTube.
  */
 
-const REMOVED_REASON = 'Removed from YouTube or not embeddable';
+const REMOVED_REASON = 'Removed from YouTube or no way to play it';
 
 function migrate(db) {
   const has = db.prepare("SELECT 1 FROM pragma_table_info('videos') WHERE name='alive_checked_at'").get();
@@ -35,20 +35,40 @@ async function pool(items, n, fn) {
   }));
 }
 
-/** true = plays, false = gone / can't embed, null = couldn't tell (leave it). */
-async function isAlive(videoId, { fetchImpl = fetch, retryMs = 5000 } = {}) {
+const INVIDIOUS_URL = process.env.INVIDIOUS_URL || 'http://invidious:3000';
+
+/** Does our own stream path (Invidious, 360p mp4 then DASH itags) have this video? true/false, null = couldn't tell. */
+async function streamExists(videoId, { fetchImpl = fetch } = {}) {
+  let sawError = false;
+  for (const itag of [18, 136, 137]) {
+    try {
+      const r = await fetchImpl(`${INVIDIOUS_URL}/latest_version?id=${videoId}&itag=${itag}`, { redirect: 'manual' });
+      if (r.headers.get('location')) return true;
+    } catch { sawError = true; }
+  }
+  return sawError ? null : false;
+}
+
+/**
+ * true = plays, false = gone, null = couldn't tell (leave it).
+ * oEmbed 401 means the owner turned embedding off: the web player then plays our
+ * own stream instead, so that only counts as dead when no stream exists either.
+ * 403/404 = deleted or private: dead.
+ */
+async function isAlive(videoId, { fetchImpl = fetch, retryMs = 5000, streamImpl = streamExists } = {}) {
   for (let t = 0; t < 3; t++) {
     try {
       const r = await fetchImpl(`https://www.youtube.com/oembed?format=json&url=https://www.youtube.com/watch?v=${videoId}`);
       if (r.status === 200) return true;
-      if (r.status === 401 || r.status === 403 || r.status === 404) return false;
+      if (r.status === 401) { const st = await streamImpl(videoId); if (st !== null) return st; }
+      else if (r.status === 403 || r.status === 404) return false;
     } catch { /* network: retry */ }
     if (retryMs) await sleep(retryMs * (t + 1));
   }
   return null;
 }
 
-async function sweepRemoved(dbModule, { limit = 2000, concurrency = 6, fetchImpl, retryMs, now = Date.now() } = {}) {
+async function sweepRemoved(dbModule, { limit = 2000, concurrency = 6, fetchImpl, retryMs, streamImpl, now = Date.now() } = {}) {
   const d = dbModule.getDb();
   const rows = d.prepare(`
     SELECT video_id FROM videos WHERE status = 'approved'
@@ -58,7 +78,7 @@ async function sweepRemoved(dbModule, { limit = 2000, concurrency = 6, fetchImpl
   const mark = d.prepare('UPDATE videos SET alive_checked_at = ? WHERE video_id = ?');
   const out = { checked: 0, removed: 0, unknown: 0 };
   await pool(rows, concurrency, async ({ video_id }) => {
-    const a = await isAlive(video_id, { fetchImpl, retryMs });
+    const a = await isAlive(video_id, { fetchImpl, retryMs, streamImpl });
     if (a === false) { dbModule.updateVideoStatus(video_id, 'rejected', REMOVED_REASON); out.removed++; }
     if (a === null) out.unknown++;
     else mark.run(now, video_id);
@@ -99,4 +119,4 @@ async function prereviewKidChannels(dbModule, gate, profileId, { limit = 400, co
   return out;
 }
 
-module.exports = { migrate, isAlive, sweepRemoved, unreviewedForKid, prereviewKidChannels, REMOVED_REASON };
+module.exports = { migrate, isAlive, streamExists, sweepRemoved, unreviewedForKid, prereviewKidChannels, REMOVED_REASON };

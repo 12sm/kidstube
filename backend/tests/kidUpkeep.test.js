@@ -8,12 +8,15 @@ afterAll(() => teardownTestDb(db));
 
 const status = id => db.getDb().prepare('SELECT status, rejection_reason, alive_checked_at FROM videos WHERE video_id = ?').get(id);
 
-test('sweepRemoved rejects 404/401, keeps 200, leaves unknowns unchecked', async () => {
-  for (const id of ['ok1', 'gone1', 'priv1', 'flaky1']) seedVideo(db, { video_id: id, channel_id: 'A' });
-  const codes = { ok1: 200, gone1: 404, priv1: 401, flaky1: 500 };
+test('sweepRemoved rejects 404 and 401-with-no-stream, keeps 200 and 401-with-stream, leaves unknowns unchecked', async () => {
+  for (const id of ['ok1', 'gone1', 'priv1', 'flaky1', 'noembed1']) seedVideo(db, { video_id: id, channel_id: 'A' });
+  const codes = { ok1: 200, gone1: 404, priv1: 401, flaky1: 500, noembed1: 401 };
   const fetchImpl = async url => ({ status: codes[url.match(/v=([\w-]+)/)[1]] });
-  const r = await up.sweepRemoved(db, { fetchImpl, retryMs: 0, now: 123 });
-  expect(r).toEqual({ checked: 4, removed: 2, unknown: 1 });
+  // embedding off but our stream has it -> still plays; priv1 has no stream -> dead
+  const streamImpl = async id => id === 'noembed1';
+  const r = await up.sweepRemoved(db, { fetchImpl, streamImpl, retryMs: 0, now: 123 });
+  expect(r).toEqual({ checked: 5, removed: 2, unknown: 1 });
+  expect(status('noembed1')).toMatchObject({ status: 'approved', alive_checked_at: 123 });
   expect(status('ok1')).toMatchObject({ status: 'approved', alive_checked_at: 123 });
   expect(status('gone1')).toMatchObject({ status: 'rejected', rejection_reason: up.REMOVED_REASON });
   expect(status('priv1').status).toBe('rejected');

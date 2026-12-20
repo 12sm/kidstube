@@ -59,7 +59,12 @@ export default function MiniPlayer() {
     fullscreen, enterFullscreen, exitFullscreen
   } = usePlayerContext();
   const { isDownloaded } = useDownloads() || { isDownloaded: () => false };
-  const offline = isDownloaded(videoId);
+  const downloaded = isDownloaded(videoId);
+  // When YouTube's embed refuses a video (error 100/101/150/153: owner turned
+  // embedding off, etc.) we fall back to our own muxed mp4 stream, played in the
+  // same native <video> the downloaded videos use. null = still using the embed.
+  const [streamSrc, setStreamSrc] = useState(null);
+  const offline = downloaded || !!streamSrc;
   const { profileId } = useContext(ProfileContext) || {};
   const videoElRef = useRef(null);
   const navigate  = useNavigate();
@@ -73,6 +78,8 @@ export default function MiniPlayer() {
 
   const countdownRef    = useRef(null);
   const iframeRef       = useRef(null);
+  const videoIdRef      = useRef(null);
+  videoIdRef.current = videoId;
   const gestureLayerRef = useRef(null);
   const touchStartY   = useRef(0);
   const touchStartX   = useRef(0);
@@ -112,10 +119,11 @@ export default function MiniPlayer() {
   // Downloaded videos play from a same-origin URL (/offline-media/<id>.mp4) that the
   // service worker serves out of Cache Storage with byte-range (206) support — NOT a
   // blob: URL, which iOS Safari black-screens on for large media.
-  const offlineSrc = offline && videoId ? offlineMediaUrl(videoId) : undefined;
+  const offlineSrc = downloaded && videoId ? offlineMediaUrl(videoId) : streamSrc || undefined;
 
   // Reset state when video changes, then register for infoDelivery
   useEffect(() => {
+    setStreamSrc(null);
     setMuted(false);
     setPlaying(false);
     playingRef.current = false;
@@ -254,6 +262,20 @@ export default function MiniPlayer() {
           JSON.stringify({ event: 'listening', id: 1 }),
           'https://www.youtube.com'
         );
+      }
+
+      // Embed refused this video: ask the server for a stream (same review gate).
+      if (data?.event === 'onError' && videoId && !downloaded) {
+        const id = videoId;
+        fetch(`/api/play/${encodeURIComponent(id)}?profile_id=${encodeURIComponent(profileId || '')}`)
+          .then(r => {
+            if (r.ok) return r.json();
+            // 502 = no stream either: the server re-checks and hides the video.
+            if (r.status === 502) fetch(`/api/play/${encodeURIComponent(id)}/unplayable`, { method: 'POST' }).catch(() => {});
+            return null;
+          })
+          .then(j => { if (j?.url && id === videoIdRef.current) setStreamSrc(j.url); })
+          .catch(() => {});
       }
 
       if (data?.event === 'infoDelivery' && data?.info) {

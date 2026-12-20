@@ -551,6 +551,63 @@ app.get('/api/stream/:videoId', async (req, res) => {
   }
 });
 
+// ── Web/PWA playback fallback ────────────────────────────────────────────────
+// The YouTube embed refuses some videos (owner turned embedding off: player
+// errors 101/150/153). The web player then asks here for a 360p muxed mp4 that
+// it plays in a native <video>. Same review gate as /api/stream: a video the
+// child may not play gets no stream. The mp4 is proxied from our own origin so
+// it works over https and with byte ranges (iOS needs 206s).
+const playCache = new Map(); // videoId -> { url, expiresAt }
+
+app.get('/api/play/:videoId', async (req, res) => {
+  const { videoId } = req.params;
+  if (!/^[a-zA-Z0-9_-]{6,15}$/.test(videoId)) return res.status(400).json({ error: 'Invalid video ID' });
+  const profileId = parseInt(req.query.profile_id) || reviewGate.youngestProfile(db)?.profileId || null;
+  const gate = profileId && db.isAdultProfile(profileId)
+    ? { playable: true }
+    : profileId
+      ? await reviewGate.checkPlayable(db, videoId, profileId).catch(() => ({ playable: false }))
+      : { playable: false };
+  if (!gate.playable) return res.status(403).json({ error: 'Video not available', reason: gate.reason || 'review_failed' });
+  try {
+    const hit = playCache.get(videoId);
+    if (!hit || hit.expiresAt < Date.now()) {
+      const url = await resolveInvidiousUrl(videoId, 18);
+      if (!url) throw new Error('No muxed stream');
+      playCache.set(videoId, { url, expiresAt: Date.now() + STREAM_CACHE_TTL_MS });
+    }
+    res.json({ url: `/api/play/${videoId}/media`, type: 'mp4' });
+  } catch (err) {
+    console.error(`[play] No stream for ${videoId}: ${err.message}`);
+    res.status(502).json({ error: 'Stream unavailable', detail: err.message });
+  }
+});
+
+// Bytes for a stream /api/play/:id just approved (404 unless it was resolved first).
+app.get('/api/play/:videoId/media', async (req, res) => {
+  const hit = playCache.get(req.params.videoId);
+  if (!hit || hit.expiresAt < Date.now()) return res.status(404).end();
+  try { await proxyStream(hit.url, req, res); }
+  catch (err) { console.error(`[play] proxy failed ${req.params.videoId}:`, err.message); if (!res.headersSent) res.status(502).end(); }
+});
+
+// The player reports "embed refused AND no stream". Re-check here (never trust
+// the client), and only then take the video out of the feed. This only ever
+// narrows what a child sees: it rejects, never approves.
+app.post('/api/play/:videoId/unplayable', async (req, res) => {
+  const { videoId } = req.params;
+  if (!/^[a-zA-Z0-9_-]{6,15}$/.test(videoId)) return res.status(400).json({ error: 'Invalid video ID' });
+  const v = db.getVideoById(videoId);
+  if (!v || v.status !== 'approved') return res.json({ rejected: false });
+  for (const itag of [18, 136, 137]) {
+    const url = await resolveInvidiousUrl(videoId, itag).catch(() => null);
+    if (url) return res.json({ rejected: false });
+  }
+  db.updateVideoStatus(videoId, 'rejected', 'Unplayable: embed refused and no stream');
+  console.log(`[play] ${videoId} rejected as unplayable`);
+  res.json({ rejected: true });
+});
+
 // Proxy video/audio streams — pipes YouTube CDN bytes through our server to the Roku.
 // CDN URLs have ratebypass=yes + PO token from Invidious, so no throttling.
 const { Readable } = require('stream');
