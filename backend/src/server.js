@@ -560,6 +560,12 @@ app.get('/api/stream/:videoId', async (req, res) => {
 const playCache = new Map(); // videoId -> { url, hls, expiresAt }
 const PLAY_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // CDN links last ~6h; a long video must not 404 mid-play
 const hlsLib = require('./hls');
+// Byte routes re-check cheaply that a kid's cached entry is still approved
+// (a later reject/unplayable must stop the bytes, not wait out the TTL).
+function playEntryOk(videoId, hit) {
+  if (!hit || hit.expiresAt < Date.now()) return false;
+  return hit.adult || db.getVideoById(videoId)?.status === 'approved';
+}
 const PLAY_ITAGS = [136, 137, 134]; // 720p, 1080p, 360p video-only (avc1); audio is itag 140
 
 // Resolve the CDN links + segment indexes for the HLS rendition set. Throws if
@@ -613,7 +619,9 @@ app.get('/api/play/:videoId', async (req, res) => {
         buildPlayHls(videoId).catch(err => { console.error(`[play] hls failed ${videoId}: ${err.message}`); return null; }),
       ]);
       if (!url && !hls) throw new Error('No stream');
-      hit = { url, hls, expiresAt: Date.now() + PLAY_CACHE_TTL_MS };
+      // A failed/partial HLS build must not stick for hours: retry soon.
+      hit = { url, hls, adult: !!(profileId && db.isAdultProfile(profileId)), expiresAt: Date.now() + (hls ? PLAY_CACHE_TTL_MS : STREAM_CACHE_TTL_MS / 25) };
+      for (const [k, v] of playCache) if (v.expiresAt < Date.now()) playCache.delete(k);
       playCache.set(videoId, hit);
     }
     const out = { url: hit.url ? `/api/play/${videoId}/media` : null, type: 'mp4' };
@@ -628,7 +636,7 @@ app.get('/api/play/:videoId', async (req, res) => {
 // Bytes for a stream /api/play/:id just approved (404 unless it was resolved first).
 app.get('/api/play/:videoId/media', async (req, res) => {
   const hit = playCache.get(req.params.videoId);
-  if (!hit?.url || hit.expiresAt < Date.now()) return res.status(404).end();
+  if (!hit?.url || !playEntryOk(req.params.videoId, hit)) return res.status(404).end();
   try { await proxyStream(hit.url, req, res); }
   catch (err) { console.error(`[play] proxy failed ${req.params.videoId}:`, err.message); if (!res.headersSent) res.status(502).end(); }
 });
@@ -637,7 +645,7 @@ app.get('/api/play/:videoId/media', async (req, res) => {
 // gate and cached the entry (404 otherwise), same as /media.
 app.get('/api/play/:videoId/hls/:file', async (req, res) => {
   const hit = playCache.get(req.params.videoId);
-  if (!hit?.hls || hit.expiresAt < Date.now()) return res.status(404).end();
+  if (!hit?.hls || !playEntryOk(req.params.videoId, hit)) return res.status(404).end();
   const m = /^(master\.m3u8|(a|v\d+)\.(m3u8|mp4))$/.exec(req.params.file);
   if (!m) return res.status(404).end();
   if (m[1] === 'master.m3u8') {
@@ -667,6 +675,7 @@ app.post('/api/play/:videoId/unplayable', async (req, res) => {
     if (url) return res.json({ rejected: false });
   }
   db.updateVideoStatus(videoId, 'rejected', 'Unplayable: embed refused and no stream');
+  playCache.delete(videoId);
   console.log(`[play] ${videoId} rejected as unplayable`);
   res.json({ rejected: true });
 });

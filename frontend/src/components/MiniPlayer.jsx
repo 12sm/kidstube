@@ -64,6 +64,7 @@ export default function MiniPlayer() {
   // embedding off, etc.) we fall back to our own muxed mp4 stream, played in the
   // same native <video> the downloaded videos use. null = still using the embed.
   const [streamSrc, setStreamSrc] = useState(null);
+  const streamAltRef = useRef(null); // 360p mp4 to fall back to if HLS errors
   const offline = downloaded || !!streamSrc;
   const { profileId } = useContext(ProfileContext) || {};
   const videoElRef = useRef(null);
@@ -278,7 +279,7 @@ export default function MiniPlayer() {
             // iOS/Safari plays HLS natively: 720p/1080p. Elsewhere, the 360p mp4.
             const nativeHls = document.createElement('video').canPlayType('application/vnd.apple.mpegurl');
             const src = (j.hlsUrl && nativeHls) ? j.hlsUrl : j.url;
-            if (src) setStreamSrc(src); })
+            if (src) { setStreamSrc(src); streamAltRef.current = src !== j.url ? j.url : null; } })
           .catch(() => {});
       }
 
@@ -600,6 +601,7 @@ export default function MiniPlayer() {
           key={videoId}
           ref={videoElRef}
           src={offlineSrc}
+          onError={() => { if (streamAltRef.current && streamSrc && !downloaded) { const alt = streamAltRef.current; streamAltRef.current = null; setStreamSrc(alt); } }}
           preload="auto"
           className="w-full h-full border-0 bg-black"
           autoPlay
